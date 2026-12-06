@@ -1,0 +1,275 @@
+{
+  "entities": {
+    "UserPreferenceProfile": {
+      "title": "UserPreferenceProfile",
+      "description": "Cloud-synced operator UI preferences (non-secret workstation settings).",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the owner.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "theme": {
+          "type": "string",
+          "enum": ["dark", "light"]
+        },
+        "defaultEnvironment": {
+          "type": "string",
+          "enum": ["PAPER", "DEMO", "LIVE"]
+        },
+        "defaultEpic": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "defaultResolution": {
+          "type": "string",
+          "enum": ["MINUTE", "MINUTE_5", "MINUTE_15", "HOUR", "HOUR_4", "DAY"]
+        },
+        "compactDensity": {
+          "type": "boolean"
+        },
+        "audioMuted": {
+          "type": "boolean"
+        },
+        "masterVolume": {
+          "type": "number"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "theme",
+        "defaultEnvironment",
+        "defaultEpic",
+        "defaultResolution",
+        "compactDensity",
+        "audioMuted",
+        "masterVolume",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "SavedWorkspaceLayout": {
+      "title": "SavedWorkspaceLayout",
+      "description": "User-saved workstation docking preset.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "layoutId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 240
+        },
+        "widgetIds": {
+          "type": "array",
+          "description": "Ordered widget identifiers (1 to 16 entries)."
+        },
+        "activeEnvironment": {
+          "type": "string",
+          "enum": ["PAPER", "DEMO", "LIVE"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "layoutId",
+        "name",
+        "description",
+        "widgetIds",
+        "activeEnvironment",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "TradeJournalNote": {
+      "title": "TradeJournalNote",
+      "description": "Operator market thesis and execution review note.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "noteId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "epic": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "environment": {
+          "type": "string",
+          "enum": ["PAPER", "DEMO", "LIVE"]
+        },
+        "sentiment": {
+          "type": "string",
+          "enum": ["BULLISH", "BEARISH", "NEUTRAL"]
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "body": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2000
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "noteId",
+        "epic",
+        "environment",
+        "sentiment",
+        "title",
+        "body",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "StrategyBacktestSummary": {
+      "title": "StrategyBacktestSummary",
+      "description": "Cloud-synced compact quantitative backtest benchmark summary.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "runId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "strategyId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "epic": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "resolution": {
+          "type": "string",
+          "enum": ["MINUTE", "MINUTE_5", "MINUTE_15", "HOUR", "HOUR_4", "DAY"]
+        },
+        "totalReturnPct": {
+          "type": "number"
+        },
+        "sharpeRatio": {
+          "type": "number"
+        },
+        "maxDrawdownPct": {
+          "type": "number"
+        },
+        "winRatePct": {
+          "type": "number"
+        },
+        "totalTrades": {
+          "type": "integer"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "runId",
+        "strategyId",
+        "epic",
+        "resolution",
+        "totalReturnPct",
+        "sharpeRatio",
+        "maxDrawdownPct",
+        "winRatePct",
+        "totalTrades",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}/preferences/{profileId}": {
+      "schema": {
+        "$ref": "#/entities/UserPreferenceProfile"
+      },
+      "description": "Operator cloud-synced UI preferences bound strictly to authenticated userId."
+    },
+    "/users/{userId}/workspaces/{layoutId}": {
+      "schema": {
+        "$ref": "#/entities/SavedWorkspaceLayout"
+      },
+      "description": "Cloud-synced saved dockable workspace layouts bound to userId."
+    },
+    "/users/{userId}/journal/{noteId}": {
+      "schema": {
+        "$ref": "#/entities/TradeJournalNote"
+      },
+      "description": "Operator trade journal notes synced per user."
+    },
+    "/users/{userId}/backtests/{runId}": {
+      "schema": {
+        "$ref": "#/entities/StrategyBacktestSummary"
+      },
+      "description": "Compact quantitative strategy backtest summaries synced per user."
+    }
+  }
+}

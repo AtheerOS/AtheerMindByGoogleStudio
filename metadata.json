@@ -1,0 +1,8 @@
+{
+  "name": "ATHEER Trading Pro",
+  "description": "Automated algorithmic trading workstation supporting Capital.com Demo & Live execution, dynamic instrument discovery, centralized risk authority, OMS reconciliation, strategy backtesting, and Drag & Dock workspaces.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

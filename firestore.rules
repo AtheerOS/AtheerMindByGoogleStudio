@@ -1,0 +1,305 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Default-deny global catch-all
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidResolution(res) {
+      return res in ['MINUTE', 'MINUTE_5', 'MINUTE_15', 'HOUR', 'HOUR_4', 'DAY'];
+    }
+
+    function isValidEnvironment(env) {
+      return env in ['PAPER', 'DEMO', 'LIVE'];
+    }
+
+    function isValidUserPreferenceProfile(data) {
+      return data.keys().hasAll([
+          'ownerId',
+          'theme',
+          'defaultEnvironment',
+          'defaultEpic',
+          'defaultResolution',
+          'compactDensity',
+          'audioMuted',
+          'masterVolume',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerId',
+          'theme',
+          'defaultEnvironment',
+          'defaultEpic',
+          'defaultResolution',
+          'compactDensity',
+          'audioMuted',
+          'masterVolume',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        isValidId(data.ownerId) &&
+        data.ownerId == request.auth.uid &&
+        data.theme is string && data.theme in ['dark', 'light'] &&
+        data.defaultEnvironment is string && isValidEnvironment(data.defaultEnvironment) &&
+        data.defaultEpic is string && data.defaultEpic.size() >= 1 && data.defaultEpic.size() <= 64 &&
+        data.defaultResolution is string && isValidResolution(data.defaultResolution) &&
+        data.compactDensity is bool &&
+        data.audioMuted is bool &&
+        data.masterVolume is number && data.masterVolume >= 0 && data.masterVolume <= 100 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidSavedWorkspaceLayout(data) {
+      return data.keys().hasAll([
+          'ownerId',
+          'layoutId',
+          'name',
+          'description',
+          'widgetIds',
+          'activeEnvironment',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerId',
+          'layoutId',
+          'name',
+          'description',
+          'widgetIds',
+          'activeEnvironment',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        isValidId(data.ownerId) &&
+        data.ownerId == request.auth.uid &&
+        isValidId(data.layoutId) &&
+        data.layoutId.size() <= 64 &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 80 &&
+        data.description is string && data.description.size() <= 240 &&
+        data.widgetIds is list && data.widgetIds.size() >= 1 && data.widgetIds.size() <= 16 &&
+        data.widgetIds[0] is string && data.widgetIds[0].size() >= 1 && data.widgetIds[0].size() <= 64 &&
+        data.activeEnvironment is string && isValidEnvironment(data.activeEnvironment) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidTradeJournalNote(data) {
+      return data.keys().hasAll([
+          'ownerId',
+          'noteId',
+          'epic',
+          'environment',
+          'sentiment',
+          'title',
+          'body',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerId',
+          'noteId',
+          'epic',
+          'environment',
+          'sentiment',
+          'title',
+          'body',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        isValidId(data.ownerId) &&
+        data.ownerId == request.auth.uid &&
+        isValidId(data.noteId) &&
+        data.noteId.size() <= 64 &&
+        data.epic is string && data.epic.size() >= 1 && data.epic.size() <= 64 &&
+        data.environment is string && isValidEnvironment(data.environment) &&
+        data.sentiment is string && data.sentiment in ['BULLISH', 'BEARISH', 'NEUTRAL'] &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 120 &&
+        data.body is string && data.body.size() >= 1 && data.body.size() <= 2000 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidStrategyBacktestSummary(data) {
+      return data.keys().hasAll([
+          'ownerId',
+          'runId',
+          'strategyId',
+          'epic',
+          'resolution',
+          'totalReturnPct',
+          'sharpeRatio',
+          'maxDrawdownPct',
+          'winRatePct',
+          'totalTrades',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerId',
+          'runId',
+          'strategyId',
+          'epic',
+          'resolution',
+          'totalReturnPct',
+          'sharpeRatio',
+          'maxDrawdownPct',
+          'winRatePct',
+          'totalTrades',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        isValidId(data.ownerId) &&
+        data.ownerId == request.auth.uid &&
+        isValidId(data.runId) &&
+        data.runId.size() <= 64 &&
+        data.strategyId is string && data.strategyId.size() >= 1 && data.strategyId.size() <= 64 &&
+        data.epic is string && data.epic.size() >= 1 && data.epic.size() <= 64 &&
+        data.resolution is string && isValidResolution(data.resolution) &&
+        data.totalReturnPct is number && data.totalReturnPct >= -100 && data.totalReturnPct <= 100000 &&
+        data.sharpeRatio is number && data.sharpeRatio >= -50 && data.sharpeRatio <= 50 &&
+        data.maxDrawdownPct is number && data.maxDrawdownPct >= 0 && data.maxDrawdownPct <= 100 &&
+        data.winRatePct is number && data.winRatePct >= 0 && data.winRatePct <= 100 &&
+        data.totalTrades is int && data.totalTrades >= 0 && data.totalTrades <= 1000000 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    match /users/{userId}/preferences/{profileId} {
+      allow get: if isValidId(userId) && isValidId(profileId) && isOwner(userId) && existing().ownerId == request.auth.uid;
+      allow list: if isValidId(userId) && isOwner(userId) && resource.data.ownerId == request.auth.uid;
+      allow create: if isValidId(userId) &&
+        isValidId(profileId) &&
+        isOwner(userId) &&
+        isValidUserPreferenceProfile(incoming()) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(userId) &&
+        isValidId(profileId) &&
+        isOwner(userId) &&
+        isValidUserPreferenceProfile(incoming()) &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'theme',
+          'defaultEnvironment',
+          'defaultEpic',
+          'defaultResolution',
+          'compactDensity',
+          'audioMuted',
+          'masterVolume',
+          'updatedAt'
+        ]);
+      allow delete: if isValidId(userId) && isValidId(profileId) && isOwner(userId) && existing().ownerId == request.auth.uid;
+    }
+
+    match /users/{userId}/workspaces/{layoutId} {
+      allow get: if isValidId(userId) && isValidId(layoutId) && isOwner(userId) && existing().ownerId == request.auth.uid;
+      allow list: if isValidId(userId) && isOwner(userId) && resource.data.ownerId == request.auth.uid;
+      allow create: if isValidId(userId) &&
+        isValidId(layoutId) &&
+        isOwner(userId) &&
+        isValidSavedWorkspaceLayout(incoming()) &&
+        incoming().layoutId == layoutId &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(userId) &&
+        isValidId(layoutId) &&
+        isOwner(userId) &&
+        isValidSavedWorkspaceLayout(incoming()) &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().layoutId == existing().layoutId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'name',
+          'description',
+          'widgetIds',
+          'activeEnvironment',
+          'updatedAt'
+        ]);
+      allow delete: if isValidId(userId) && isValidId(layoutId) && isOwner(userId) && existing().ownerId == request.auth.uid;
+    }
+
+    match /users/{userId}/journal/{noteId} {
+      allow get: if isValidId(userId) && isValidId(noteId) && isOwner(userId) && existing().ownerId == request.auth.uid;
+      allow list: if isValidId(userId) && isOwner(userId) && resource.data.ownerId == request.auth.uid;
+      allow create: if isValidId(userId) &&
+        isValidId(noteId) &&
+        isOwner(userId) &&
+        isValidTradeJournalNote(incoming()) &&
+        incoming().noteId == noteId &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(userId) &&
+        isValidId(noteId) &&
+        isOwner(userId) &&
+        isValidTradeJournalNote(incoming()) &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().noteId == existing().noteId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'epic',
+          'environment',
+          'sentiment',
+          'title',
+          'body',
+          'updatedAt'
+        ]);
+      allow delete: if isValidId(userId) && isValidId(noteId) && isOwner(userId) && existing().ownerId == request.auth.uid;
+    }
+
+    match /users/{userId}/backtests/{runId} {
+      allow get: if isValidId(userId) && isValidId(runId) && isOwner(userId) && existing().ownerId == request.auth.uid;
+      allow list: if isValidId(userId) && isOwner(userId) && resource.data.ownerId == request.auth.uid;
+      allow create: if isValidId(userId) &&
+        isValidId(runId) &&
+        isOwner(userId) &&
+        isValidStrategyBacktestSummary(incoming()) &&
+        incoming().runId == runId &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(userId) &&
+        isValidId(runId) &&
+        isOwner(userId) &&
+        isValidStrategyBacktestSummary(incoming()) &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().runId == existing().runId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'totalReturnPct',
+          'sharpeRatio',
+          'maxDrawdownPct',
+          'winRatePct',
+          'totalTrades',
+          'updatedAt'
+        ]);
+      allow delete: if isValidId(userId) && isValidId(runId) && isOwner(userId) && existing().ownerId == request.auth.uid;
+    }
+  }
+}
