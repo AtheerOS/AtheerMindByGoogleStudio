@@ -4,6 +4,7 @@ import path from 'path';
 import { createInitialAuthorizationAgreement } from './authorizationService.ts';
 import { computeAuditHash } from './security.ts';
 import type {
+  ActiveTradeDecision,
   AtieAutonomousConfig,
   AuditEvent,
   AudioAlertConfig,
@@ -84,6 +85,7 @@ export interface PersistedState {
   authorizationAgreement?: OwnerAuthorizationAgreement;
   positionSupervisionConfig?: PositionSupervisionConfig;
   positionSupervisionEvents?: PositionSupervisionEvent[];
+  activeTradeDecisions?: ActiveTradeDecision[];
 }
 
 const DATA_DIR = path.resolve(process.cwd(), '.data');
@@ -1178,6 +1180,7 @@ export function createInitialState(): PersistedState {
     atieConfig: {
       enabled: true,
       autoExecute: true,
+      activeTradeManagementEnabled: true,
       resolution: 'MINUTE_15',
       maxConcurrentPositions: 3,
       cooldownMinutes: 15,
@@ -1200,6 +1203,7 @@ export function createInitialState(): PersistedState {
       volatilitySpikeMultiplier: 1.85,
     },
     positionSupervisionEvents: [],
+    activeTradeDecisions: [],
   };
 }
 
@@ -1708,6 +1712,14 @@ export class StateStore {
     }
     if (!s.positionSupervisionEvents) {
       s.positionSupervisionEvents = [];
+      changed = true;
+    }
+    if (!s.activeTradeDecisions) {
+      s.activeTradeDecisions = [];
+      changed = true;
+    }
+    if (s.atieConfig && s.atieConfig.activeTradeManagementEnabled === undefined) {
+      s.atieConfig.activeTradeManagementEnabled = true;
       changed = true;
     }
     if (this.ensureStrategyQualifications()) {

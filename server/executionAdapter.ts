@@ -66,6 +66,12 @@ export interface IExecutionAdapter {
     dealId: string,
     accountId?: string
   ): Promise<{ dealReference?: string }>;
+  partialClosePosition?(
+    environment: BrokerEnvironment,
+    dealId: string,
+    closeSize: number,
+    accountId?: string
+  ): Promise<{ dealReference?: string; remainingSize: number; closedFull: boolean }>;
   amendPosition(
     environment: BrokerEnvironment,
     dealId: string,

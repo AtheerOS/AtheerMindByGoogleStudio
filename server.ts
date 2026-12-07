@@ -46,6 +46,7 @@ import type {
   WorkstationSnapshot,
 } from './server/types.ts';
 import {
+  activePositionActionSchema,
   aiProposeOrderSchema,
   amendPositionSchema,
   atieAnalyzeSchema,
@@ -54,6 +55,7 @@ import {
   emergencyActionSchema,
   environmentSwitchSchema,
   parseRequestBody,
+  partialCloseSchema,
   positionSupervisionConfigSchema,
   riskPreflightSchema,
   strategyLifecycleTransitionSchema,
@@ -201,6 +203,7 @@ function buildSnapshot(): WorkstationSnapshot {
     authorizationAgreement: state.authorizationAgreement,
     positionSupervisionConfig: positionSupervision.getConfig(),
     positionSupervisionEvents: state.positionSupervisionEvents ?? [],
+    activeTradeDecisions: state.activeTradeDecisions ?? [],
     aiProviderStatus: aiRegistry.getStatus(),
     serviceHealth: [
       {
@@ -1595,6 +1598,40 @@ async function startServer() {
     }
   });
 
+  app.post('/api/v1/positions/:positionId/partial-close', requireOperatorAuth, async (req, res) => {
+    const parsed = parseRequestBody(partialCloseSchema, req, res);
+    if (!parsed) return;
+    try {
+      const sess = (req as Request & { operatorSession?: PersistedSessionRecord }).operatorSession;
+      const result = await riskOms.partialClosePosition(
+        String(req.params.positionId),
+        parsed,
+        sess?.actor || 'Owner'
+      );
+      broadcast({ type: 'SNAPSHOT_UPDATED' });
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Partial close failed' });
+    }
+  });
+
+  app.post('/api/v1/positions/:positionId/active-action', requireOperatorAuth, async (req, res) => {
+    const parsed = parseRequestBody(activePositionActionSchema, req, res);
+    if (!parsed) return;
+    try {
+      const sess = (req as Request & { operatorSession?: PersistedSessionRecord }).operatorSession;
+      const result = await positionSupervision.executeActiveAction(
+        String(req.params.positionId),
+        parsed.action,
+        sess?.actor || 'Owner'
+      );
+      broadcast({ type: 'SNAPSHOT_UPDATED' });
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Active trade action failed' });
+    }
+  });
+
   // --- Strategies, Signals & Backtesting ---
   app.post('/api/v1/strategies/:strategyId/toggle', requireOperatorAuth, (req, res) => {
     const strat = store.state.strategies.find((s) => s.strategyId === req.params.strategyId);
@@ -2114,6 +2151,7 @@ async function startServer() {
     const body = (req.body ?? {}) as Partial<{
       enabled: boolean;
       autoExecute: boolean;
+      activeTradeManagementEnabled: boolean;
       resolution: CandleResolution;
       maxConcurrentPositions: number;
       cooldownMinutes: number;
@@ -2130,6 +2168,9 @@ async function startServer() {
     ];
     if (typeof body.enabled === 'boolean') cfg.enabled = body.enabled;
     if (typeof body.autoExecute === 'boolean') cfg.autoExecute = body.autoExecute;
+    if (typeof body.activeTradeManagementEnabled === 'boolean') {
+      cfg.activeTradeManagementEnabled = body.activeTradeManagementEnabled;
+    }
     if (body.resolution && allowedResolutions.includes(body.resolution)) {
       cfg.resolution = body.resolution;
     }
@@ -2160,11 +2201,25 @@ async function startServer() {
       correlationId: `atie-cfg-${Date.now()}`,
       summary: `ATIE autonomous engine ${cfg.enabled ? 'ENABLED' : 'PAUSED'} · Auto-Trade ${
         cfg.autoExecute ? 'ON' : 'OFF'
-      } · ${cfg.resolution} · Max concurrent ${cfg.maxConcurrentPositions}`,
+      } · ActiveMgmt ${cfg.activeTradeManagementEnabled !== false ? 'ON' : 'OFF'} · ${cfg.resolution} · Max concurrent ${cfg.maxConcurrentPositions}`,
     });
     store.save();
     broadcast({ type: 'SNAPSHOT_UPDATED' });
     res.json({ atieConfig: cfg });
+  });
+
+  app.get('/api/v1/ai/active-management', requireOperatorAuth, async (_req, res) => {
+    try {
+      const env = store.state.activeEnvironment;
+      const decisions = await positionSupervision.evaluateActivePortfolio(env, true);
+      store.save();
+      broadcast({ type: 'SNAPSHOT_UPDATED' });
+      res.json({ environment: env, decisions });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed to evaluate active trade management',
+      });
+    }
   });
 
   app.post('/api/v1/ai/run-cycle', requireOperatorAuth, async (_req, res) => {
@@ -2995,6 +3050,13 @@ async function startServer() {
         throw new Error(`Authenticate Capital.com ${feedEnv} session in API Vault before running ATIE`);
       }
       return { executed: 0, evaluated: 0, skipped: `No active ${feedEnv} session` };
+    }
+
+    // Protective active position management precedes new-entry gates (ADR-001)
+    if (cfg.activeTradeManagementEnabled !== false) {
+      await positionSupervision
+        .evaluateActivePortfolio(env, triggerSource === 'MANUAL_TRIGGER')
+        .catch(() => []);
     }
 
     const emergencyBlocked =

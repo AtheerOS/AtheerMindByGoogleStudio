@@ -453,6 +453,78 @@ export class PaperExecutionAdapter implements IExecutionAdapter {
     return { dealReference };
   }
 
+  public async partialClosePosition(
+    environment: BrokerEnvironment,
+    dealId: string,
+    closeSize: number,
+    accountId?: string
+  ): Promise<{ dealReference: string; remainingSize: number; closedFull: boolean }> {
+    this.ensurePaperEnvironment(environment);
+    const acc = this.getPaperAccount(accountId);
+    const pos = this.store.state.positions.find(
+      (p) => p.environment === 'PAPER' && p.dealId === dealId && p.status === 'OPEN'
+    );
+    if (!pos) {
+      throw new Error(`Open paper position ${dealId} not found`);
+    }
+    if (!Number.isFinite(closeSize) || closeSize <= 0) {
+      throw new Error('Partial close size must be greater than 0');
+    }
+    const inst = this.store.state.instruments.find((i) => i.brokerEpic === pos.brokerEpic);
+    const minDeal = inst?.spec.minDealSize ?? 0.01;
+    const remainder = Number((pos.size - closeSize).toFixed(6));
+
+    if (closeSize >= pos.size || remainder < minDeal) {
+      const fullRes = await this.closePosition(environment, dealId, accountId);
+      return { dealReference: fullRes.dealReference, remainingSize: 0, closedFull: true };
+    }
+
+    const q = this.getPaperQuote(pos.brokerEpic);
+    const closePrice =
+      pos.direction === 'BUY'
+        ? q?.bid ?? pos.currentBid ?? pos.entryPrice
+        : q?.ask ?? pos.currentAsk ?? pos.entryPrice;
+    const contractSize = inst?.spec.contractSize ?? 1;
+    const quotes = this.marketFeed.getAllQuotes('PAPER');
+    const fx = resolveQuoteToAccountRateStrict(
+      inst?.quoteCurrency ?? acc.currency,
+      acc.currency,
+      quotes
+    );
+    const rate = fx.rate ?? 1;
+    const realizedPart =
+      (pos.direction === 'BUY'
+        ? (closePrice - pos.entryPrice) * closeSize * contractSize
+        : (pos.entryPrice - closePrice) * closeSize * contractSize) * rate;
+    const realizedRounded = Number(realizedPart.toFixed(2));
+    const oldSize = pos.size;
+    const remainingRatio = remainder / Math.max(oldSize, 1e-8);
+    const nowIso = new Date().toISOString();
+
+    pos.size = remainder;
+    pos.marginUsed = Number((pos.marginUsed * remainingRatio).toFixed(2));
+    pos.lastReconciledAt = nowIso;
+
+    acc.balance = Number((acc.balance + realizedRounded).toFixed(2));
+    this.recomputePaperAccountBalances();
+
+    const dealReference = `PAPER-PCLOSE-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
+    this.confirmations.set(dealReference, {
+      createdAtMs: Date.now(),
+      confirm: {
+        dealReference,
+        dealId,
+        dealStatus: 'ACCEPTED',
+        status: 'OPEN',
+        level: closePrice,
+        size: closeSize,
+        direction: pos.direction === 'BUY' ? 'SELL' : 'BUY',
+        epic: pos.brokerEpic,
+      },
+    });
+    return { dealReference, remainingSize: remainder, closedFull: false };
+  }
+
   public async amendPosition(
     environment: BrokerEnvironment,
     dealId: string,

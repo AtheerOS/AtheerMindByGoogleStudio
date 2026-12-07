@@ -1228,9 +1228,9 @@ export function PositionsView() {
                   <th className="py-2.5 px-3 font-medium text-right">Size</th>
                   <th className="py-2.5 px-3 font-medium text-right">Leverage</th>
                   <th className="py-2.5 px-3 font-medium text-right">Margin</th>
-                  <th className="py-2.5 px-3 font-medium text-right">Entry</th>
-                  <th className="py-2.5 px-3 font-medium text-right">Mark</th>
+                  <th className="py-2.5 px-3 font-medium text-right">Entry / Mark</th>
                   <th className="py-2.5 px-3 font-medium text-right">Stop / Target</th>
+                  <th className="py-2.5 px-3 font-medium">Active AI (EV / Action)</th>
                   <th className="py-2.5 px-3 font-medium text-right">P&L</th>
                   <th className="py-2.5 px-3 font-medium text-right">Actions</th>
                 </tr>
@@ -1241,6 +1241,9 @@ export function PositionsView() {
                   const posInst = snapshot.instruments.find((i) => i.brokerEpic === p.brokerEpic);
                   const posLev = p.leverageUsed ?? posInst?.spec.leverageMax ?? 200;
                   const acctLabel = p.accountName ?? subNameMap.get(p.accountId) ?? activeAcc?.accountName ?? p.accountId;
+                  const activeDec = (snapshot.activeTradeDecisions ?? []).find(
+                    (d) => d.positionId === p.positionId
+                  );
                   return (
                     <tr key={p.positionId} className="border-b border-[var(--border-subtle)]/50">
                       <td className="py-2.5 px-3 font-mono text-[11px]">{p.dealId}</td>
@@ -1262,9 +1265,11 @@ export function PositionsView() {
                       <td className="py-2.5 px-3 text-right font-mono tabular-nums">
                         ${p.marginUsed.toFixed(2)}
                       </td>
-                      <td className="py-2.5 px-3 text-right font-mono tabular-nums">{p.entryPrice}</td>
                       <td className="py-2.5 px-3 text-right font-mono tabular-nums">
-                        {p.direction === 'BUY' ? p.currentBid : p.currentAsk}
+                        <div>{p.entryPrice}</div>
+                        <div className="text-[11px] text-[var(--text-muted)]">
+                          → {p.direction === 'BUY' ? p.currentBid : p.currentAsk}
+                        </div>
                       </td>
                       <td className="py-2.5 px-3 text-right font-mono tabular-nums">
                         {isEdit ? (
@@ -1290,6 +1295,30 @@ export function PositionsView() {
                           </span>
                         )}
                       </td>
+                      <td className="py-2.5 px-3 font-mono text-[11px] tabular-nums">
+                        {activeDec ? (
+                          <div>
+                            <div
+                              className={`font-bold ${
+                                activeDec.action === 'TAKE_PROFIT_NOW' || activeDec.action === 'PARTIAL_CLOSE'
+                                  ? 'text-[var(--accent-gold)]'
+                                  : activeDec.action === 'TRAIL_STOP'
+                                  ? 'text-[var(--accent-teal)]'
+                                  : activeDec.action === 'EXIT_FLAT'
+                                  ? 'text-[var(--negative)]'
+                                  : 'text-[var(--text-secondary)]'
+                              }`}
+                            >
+                              {activeDec.action} · Hold EV {activeDec.expectedValueHoldR >= 0 ? '+' : ''}{activeDec.expectedValueHoldR}R
+                            </div>
+                            <div className="text-[10px] text-[var(--text-muted)]">
+                              P(TP) {Math.round(activeDec.probTargetHit * 100)}% · {activeDec.microstructureVerdict}
+                            </div>
+                          </div>
+                        ) : (
+                          <span className="text-[var(--text-muted)]">Pending EV scan</span>
+                        )}
+                      </td>
                       <td
                         className={`py-2.5 px-3 text-right font-mono tabular-nums font-semibold ${
                           p.unrealizedPnl >= 0 ? 'text-[var(--positive)]' : 'text-[var(--negative)]'
@@ -1297,7 +1326,7 @@ export function PositionsView() {
                       >
                         {p.unrealizedPnl >= 0 ? '+' : ''}${p.unrealizedPnl.toFixed(2)}
                       </td>
-                      <td className="py-2.5 px-3 text-right space-x-1.5 whitespace-nowrap">
+                      <td className="py-2.5 px-3 text-right space-x-1 whitespace-nowrap">
                         {isEdit ? (
                           <button
                             type="button"
@@ -1315,7 +1344,7 @@ export function PositionsView() {
                                 setEditingId(null);
                               }
                             }}
-                            className="px-2 py-1 rounded bg-[var(--accent-teal)] text-[var(--accent-gold-fg)] font-semibold"
+                            className="px-2 py-1 rounded bg-[var(--accent-teal)] text-[var(--accent-gold-fg)] font-semibold whitespace-nowrap"
                           >
                             Save
                           </button>
@@ -1327,15 +1356,45 @@ export function PositionsView() {
                               setEditSl(p.stopLoss ? String(p.stopLoss) : '');
                               setEditTp(p.takeProfit ? String(p.takeProfit) : '');
                             }}
-                            className="px-2 py-1 rounded border border-[var(--border-subtle)]"
+                            className="px-2 py-1 rounded border border-[var(--border-subtle)] whitespace-nowrap"
                           >
                             Amend
                           </button>
                         )}
                         <button
                           type="button"
+                          onClick={() =>
+                            runAction(
+                              () => api.partialClosePosition(p.positionId, { closeFraction: 0.5 }),
+                              `Partially closed 50% of ${p.brokerEpic}`
+                            )
+                          }
+                          className="px-2 py-1 rounded border border-[var(--accent-gold)]/50 text-[var(--accent-gold)] hover:bg-[var(--accent-gold)]/10 whitespace-nowrap"
+                        >
+                          Partial 50%
+                        </button>
+                        {activeDec && activeDec.action !== 'HOLD' && !activeDec.executed && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              runAction(
+                                () =>
+                                  api.executeActivePositionAction(
+                                    p.positionId,
+                                    activeDec.action as Exclude<typeof activeDec.action, 'HOLD'>
+                                  ),
+                                `Applied ${activeDec.action} to ${p.brokerEpic}`
+                              )
+                            }
+                            className="px-2 py-1 rounded bg-[var(--accent-teal)] text-[var(--accent-gold-fg)] font-semibold whitespace-nowrap"
+                          >
+                            {activeDec.action === 'TRAIL_STOP' ? 'Trail SL' : activeDec.action}
+                          </button>
+                        )}
+                        <button
+                          type="button"
                           onClick={() => runAction(() => api.closePosition(p.positionId), `Closed ${p.brokerEpic}`)}
-                          className="px-2 py-1 rounded border border-[var(--negative)]/50 text-[var(--negative)] hover:bg-[var(--negative)]/10"
+                          className="px-2 py-1 rounded border border-[var(--negative)]/50 text-[var(--negative)] hover:bg-[var(--negative)]/10 whitespace-nowrap"
                         >
                           Close
                         </button>

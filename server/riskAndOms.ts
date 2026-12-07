@@ -1,4 +1,5 @@
 import crypto from 'crypto';
+import { quantizePartialCloseSize } from './atieEngine.ts';
 import type { CapitalComAdapter } from './capitalAdapter.ts';
 import type { IExecutionAdapter } from './executionAdapter.ts';
 import type { MarketFeedStore } from './marketFeed.ts';
@@ -1798,6 +1799,175 @@ export class RiskAndOmsEngine {
     return pos;
   }
 
+  /**
+   * Risk-reducing partial close operation: precedes new-entry limits (permitted even when
+   * emergency new-entry halt or daily loss caps are active), quantizes close size to broker
+   * increments, rolls tiny remainders cleanly to full close, and refuses accidental opposing
+   * hedging legs when Capital.com hedgingMode is enabled.
+   */
+  public async partialClosePosition(
+    positionId: string,
+    options: { closeFraction?: number; closeSize?: number; allowFullFallback?: boolean },
+    actor: string
+  ): Promise<{ position: Position; closedSize: number; closedFull: boolean }> {
+    const pos = this.store.state.positions.find((p) => p.positionId === positionId);
+    if (!pos) throw new Error('Position not found');
+    if (pos.status === 'CLOSED') {
+      return { position: pos, closedSize: 0, closedFull: true };
+    }
+
+    const adapter = this.getAdapter(pos.environment);
+    if (!adapter.hasActiveSession(pos.environment)) {
+      throw new Error(`${pos.environment} session inactive — cannot partially close position`);
+    }
+
+    const inst = this.store.state.instruments.find(
+      (i) => i.instrumentId === pos.instrumentId || i.brokerEpic === pos.brokerEpic
+    );
+    if (inst && inst.marketStatus !== 'TRADEABLE') {
+      throw new Error(
+        `${pos.brokerEpic} market status is ${inst.marketStatus}; partial close requires TRADEABLE status`
+      );
+    }
+    const quote = this.marketFeed.getQuote(pos.environment, pos.brokerEpic);
+    if (quote && quote.quality !== 'VALID') {
+      throw new Error(
+        `Quote quality for ${pos.brokerEpic} is ${quote.quality}; partial close blocked on degraded quote`
+      );
+    }
+
+    const minDealSize = inst?.spec.minDealSize ?? 0.01;
+    const sizeIncrement = inst?.spec.sizeIncrement ?? 0.01;
+    const rawFraction =
+      typeof options.closeSize === 'number' && options.closeSize > 0
+        ? options.closeSize / Math.max(pos.size, 1e-8)
+        : options.closeFraction ?? 0.5;
+
+    const quant = quantizePartialCloseSize({
+      openSize: pos.size,
+      closeFraction: rawFraction,
+      minDealSize,
+      sizeIncrement,
+    });
+
+    if (quant.convertedToFullClose) {
+      const closedPos = await this.closePosition(positionId, actor);
+      return { position: closedPos, closedSize: pos.size, closedFull: true };
+    }
+
+    const closedSize = quant.closeSize;
+
+    // Capital.com REST API closes positions fully via DELETE /positions/{dealId}; partial reduction
+    // works via opposing market order ONLY on netting accounts (hedgingMode === false).
+    if (pos.environment !== 'PAPER') {
+      const prefs = this.capitalAdapter.getCachedPreferences(pos.environment);
+      if (prefs?.hedgingMode) {
+        if (options.allowFullFallback) {
+          const closedPos = await this.closePosition(positionId, actor);
+          return { position: closedPos, closedSize: pos.size, closedFull: true };
+        }
+        throw new Error(
+          'Hedging mode active on broker account; use full Close or Trail SL instead of opposing partial order'
+        );
+      }
+    }
+
+    const nowIso = new Date().toISOString();
+    const outboxEntry: OutboxCommandRecord = {
+      outboxId: `obx-${crypto.randomBytes(4).toString('hex')}`,
+      commandId: `pclose-${pos.positionId}-${Date.now()}`,
+      idempotencyKey: `pclose-${pos.positionId}-${pos.dealId}-${closedSize}-${Math.floor(Date.now() / 5000)}`,
+      environment: pos.environment,
+      accountId: pos.accountId,
+      operation: 'PARTIAL_CLOSE_POSITION',
+      payload: {
+        dealId: pos.dealId,
+        epic: pos.brokerEpic,
+        closeSize: closedSize,
+        remainingTarget: Number((pos.size - closedSize).toFixed(6)),
+      },
+      status: 'PENDING_DISPATCH',
+      attempts: 1,
+      lastError: null,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+    if (!this.store.state.outboxCommands) this.store.state.outboxCommands = [];
+    this.store.state.outboxCommands.unshift(outboxEntry);
+    this.store.save();
+
+    outboxEntry.status = 'DISPATCHED';
+    outboxEntry.updatedAt = new Date().toISOString();
+
+    let closedFull = false;
+    try {
+      if (pos.environment === 'PAPER') {
+        const res = await this.paperAdapter.partialClosePosition(
+          'PAPER',
+          pos.dealId,
+          closedSize,
+          pos.accountId
+        );
+        closedFull = res.closedFull;
+      } else {
+        const oppositeDir = pos.direction === 'BUY' ? 'SELL' : 'BUY';
+        const submitRes = await adapter.submitOrder(
+          pos.environment,
+          {
+            epic: pos.brokerEpic,
+            direction: oppositeDir,
+            size: closedSize,
+            orderType: 'MARKET',
+          },
+          pos.accountId
+        );
+        const confirm = await adapter.getConfirmation(
+          pos.environment,
+          submitRes.dealReference,
+          4
+        );
+        if (confirm.dealStatus === 'REJECTED') {
+          throw new Error(confirm.reason ?? confirm.status ?? 'Broker rejected partial close order');
+        }
+      }
+      outboxEntry.status = 'CONFIRMED';
+      outboxEntry.updatedAt = new Date().toISOString();
+    } catch (err) {
+      outboxEntry.status = 'RECONCILIATION_REQUIRED';
+      outboxEntry.lastError = err instanceof Error ? err.message : 'Partial close dispatch error';
+      outboxEntry.updatedAt = new Date().toISOString();
+      this.store.save();
+      throw err;
+    }
+
+    await this.reconcileBrokerState(pos.environment);
+
+    const updatedPos =
+      this.store.state.positions.find((p) => p.positionId === positionId) ?? pos;
+
+    this.store.appendAudit({
+      actor,
+      domain: 'OMS',
+      environment: pos.environment,
+      action: closedFull || updatedPos.status === 'CLOSED' ? 'POSITION_CLOSED' : 'POSITION_PARTIAL_CLOSED',
+      correlationId: pos.dealId,
+      summary: `Partially closed ${closedSize} ${pos.brokerEpic} (${pos.direction}); remaining=${updatedPos.status === 'CLOSED' ? 0 : updatedPos.size} on ${pos.environment}`,
+    });
+    this.store.pushNotification({
+      category: 'POSITION',
+      severity: 'INFO',
+      environment: pos.environment,
+      title: `Partial Close: ${pos.brokerEpic}`,
+      message: `Closed ${closedSize} units on ${pos.environment} · Remaining ${updatedPos.status === 'CLOSED' ? 0 : updatedPos.size}`,
+    });
+    this.store.save();
+    return {
+      position: updatedPos,
+      closedSize,
+      closedFull: closedFull || updatedPos.status === 'CLOSED',
+    };
+  }
+
   public async amendPosition(
     positionId: string,
     stopLoss: number | null,
@@ -1806,6 +1976,9 @@ export class RiskAndOmsEngine {
   ): Promise<Position> {
     const pos = this.store.state.positions.find((p) => p.positionId === positionId);
     if (!pos) throw new Error('Position not found');
+    if (pos.status !== 'OPEN') {
+      throw new Error('Cannot amend a closed position');
+    }
 
     const adapter = this.getAdapter(pos.environment);
     if (!adapter.hasActiveSession(pos.environment)) {
@@ -1813,6 +1986,21 @@ export class RiskAndOmsEngine {
     }
 
     const inst = this.store.state.instruments.find((i) => i.brokerEpic === pos.brokerEpic);
+    const quote = this.marketFeed.getQuote(pos.environment, pos.brokerEpic);
+    const markPrice =
+      pos.direction === 'BUY'
+        ? quote?.bid ?? pos.currentBid
+        : quote?.ask ?? pos.currentAsk;
+
+    if (stopLoss !== null && Number.isFinite(markPrice) && markPrice > 0) {
+      if (pos.direction === 'BUY' && stopLoss >= markPrice) {
+        throw new Error(`BUY stopLoss (${stopLoss}) must remain below current bid (${markPrice})`);
+      }
+      if (pos.direction === 'SELL' && stopLoss <= markPrice) {
+        throw new Error(`SELL stopLoss (${stopLoss}) must remain above current ask (${markPrice})`);
+      }
+    }
+
     const roundedSl = this.roundToTick(stopLoss, inst?.spec.tickSize);
     const roundedTp = this.roundToTick(takeProfit, inst?.spec.tickSize);
     await adapter.amendPosition(
@@ -1830,7 +2018,7 @@ export class RiskAndOmsEngine {
       environment: pos.environment,
       action: 'POSITION_AMENDED',
       correlationId: pos.dealId,
-      summary: `Amended ${pos.brokerEpic} SL=${stopLoss ?? 'none'} TP=${takeProfit ?? 'none'}`,
+      summary: `Amended ${pos.brokerEpic} SL=${roundedSl ?? 'none'} TP=${roundedTp ?? 'none'}`,
     });
     this.store.save();
     return this.store.state.positions.find((p) => p.positionId === positionId) ?? pos;

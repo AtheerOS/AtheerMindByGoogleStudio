@@ -457,7 +457,12 @@ export interface OutboxCommandRecord {
   idempotencyKey: string;
   environment: BrokerEnvironment;
   accountId: string;
-  operation: 'CREATE_ORDER' | 'CLOSE_POSITION' | 'AMEND_POSITION' | 'CANCEL_ORDER';
+  operation:
+    | 'CREATE_ORDER'
+    | 'CLOSE_POSITION'
+    | 'PARTIAL_CLOSE_POSITION'
+    | 'AMEND_POSITION'
+    | 'CANCEL_ORDER';
   payload: Record<string, unknown>;
   status: OutboxCommandStatus;
   attempts: number;
@@ -799,6 +804,73 @@ export interface PositionSupervisionConfig {
   volatilitySpikeMultiplier: number;
 }
 
+export type ActiveTradeAction =
+  | 'HOLD'
+  | 'PARTIAL_CLOSE'
+  | 'TRAIL_STOP'
+  | 'TAKE_PROFIT_NOW'
+  | 'EXIT_FLAT';
+
+export interface AssetClassActiveSpec {
+  assetClass: AssetClass;
+  atrTrailMultiplier: number;
+  defaultCloseFraction: number;
+  maxSpreadToAtr: number;
+  minStopImprovementAtr: number;
+  minProfitForTrailingR: number;
+  oppCostSwitchThresholdR: number;
+}
+
+export interface CandlestickMicrostructure {
+  timestamp: string;
+  bodyRatio: number;
+  upperWickRatio: number;
+  lowerWickRatio: number;
+  closePosInRange: number;
+  signedBodyAtr: number;
+  spreadToAtr: number;
+  ret1Atr: number;
+  ret5Atr: number;
+  atrNorm: number;
+  battleVerdict:
+    | 'BUYER_DOMINANCE'
+    | 'SELLER_DOMINANCE'
+    | 'BUYER_ABSORPTION'
+    | 'SELLER_ABSORPTION'
+    | 'BALANCED_CONTEST'
+    | 'DOJI_INDECISION';
+  liquiditySweep: 'BULL_SWEEP_REJECT' | 'BEAR_SWEEP_REJECT' | 'NONE';
+  absorptionDetected: boolean;
+  momentumScore: number;
+  summary: string;
+}
+
+export interface ActiveTradeDecision {
+  decisionId: string;
+  positionId: string;
+  dealId: string;
+  environment: BrokerEnvironment;
+  brokerEpic: string;
+  assetClass: AssetClass;
+  direction: OrderDirection;
+  action: ActiveTradeAction;
+  executed: boolean;
+  probTargetHit: number;
+  probStopHit: number;
+  unrealizedR: number;
+  holdingBars: number;
+  expectedValueHoldR: number;
+  bestAlternativeEpic: string | null;
+  bestAlternativeEvR: number;
+  opportunityCostR: number;
+  suggestedStopLevel: number | null;
+  suggestedCloseFraction: number;
+  suggestedCloseSize: number | null;
+  microstructureVerdict: CandlestickMicrostructure['battleVerdict'];
+  rationale: string;
+  evaluatedAt: string;
+}
+
 export interface PositionSupervisionEvent {
   eventId: string;
   timestamp: string;
@@ -810,6 +882,9 @@ export interface PositionSupervisionEvent {
     | 'HOLD'
     | 'MOVE_SL_BREAKEVEN'
     | 'TRAIL_STOP_LOSS'
+    | 'PARTIAL_CLOSE'
+    | 'TAKE_PROFIT_NOW'
+    | 'EXIT_FLAT'
     | 'ALERT_VOLATILITY_SPIKE'
     | 'ALERT_SPREAD_EXPANSION'
     | 'ALERT_STALE_QUOTE'
@@ -887,6 +962,7 @@ export interface AtieAnalysisSnapshot {
     spreadToAtrPct: number;
     adxProxy: number;
   };
+  microstructure?: CandlestickMicrostructure;
   verdict: 'ACTIONABLE_PROPOSAL' | 'NO_TRADE_WAIT';
   verdictReason: string;
   proposal: {
@@ -924,6 +1000,7 @@ export interface AtieAutonomousDecision {
 export interface AtieAutonomousConfig {
   enabled: boolean;
   autoExecute: boolean;
+  activeTradeManagementEnabled?: boolean;
   resolution: CandleResolution;
   maxConcurrentPositions: number;
   cooldownMinutes: number;
@@ -1178,6 +1255,7 @@ export interface WorkstationSnapshot {
   authorizationAgreement?: OwnerAuthorizationAgreement;
   positionSupervisionConfig?: PositionSupervisionConfig;
   positionSupervisionEvents?: PositionSupervisionEvent[];
+  activeTradeDecisions?: ActiveTradeDecision[];
   aiProviderStatus?: AIProviderStatus;
   serviceHealth: ServiceHealthItem[];
 }

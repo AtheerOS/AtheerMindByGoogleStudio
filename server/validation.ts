@@ -58,6 +58,16 @@ export const amendPositionSchema = z.object({
   takeProfit: z.number().finite().positive().nullable(),
 });
 
+export const partialCloseSchema = z.object({
+  closeFraction: z.number().finite().min(0.05).max(1).optional(),
+  closeSize: z.number().finite().positive().optional(),
+  allowFullFallback: z.boolean().optional(),
+});
+
+export const activePositionActionSchema = z.object({
+  action: z.enum(['TRAIL_STOP', 'PARTIAL_CLOSE', 'TAKE_PROFIT_NOW', 'EXIT_FLAT']),
+});
+
 export const authorizationScopeSchema = z.object({
   enabledEnvironments: z.array(environmentSchema).min(1),
   authorizedAccountIds: z.array(z.string().trim().min(1)).default([]),

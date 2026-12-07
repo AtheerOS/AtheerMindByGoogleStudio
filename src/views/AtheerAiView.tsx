@@ -3,9 +3,11 @@ import {
   Activity,
   AlertTriangle,
   Brain,
+  CandlestickChart as CandleIcon,
   CheckCircle2,
   Cpu,
   Play,
+  RefreshCw,
   ShieldAlert,
   ShieldCheck,
   Sparkles,
@@ -325,13 +327,35 @@ export function AtheerAiView() {
                   atieCfg.autoExecute ? 'Switched ATIE to signal-only mode' : 'Enabled ATIE policy-gated auto-execution'
                 )
               }
-              className={`px-3 py-1.5 text-xs font-semibold rounded-md border ${
+              className={`px-3 py-1.5 text-xs font-semibold rounded-md border whitespace-nowrap ${
                 atieCfg.autoExecute
                   ? 'border-[var(--accent-gold)] text-[var(--accent-gold)] bg-[var(--accent-gold)]/10'
                   : 'border-[var(--border-subtle)] text-[var(--text-secondary)] bg-[var(--bg-input)]'
               }`}
             >
               Auto-Trade: {atieCfg.autoExecute ? 'ON' : 'OFF'}
+            </button>
+
+            <button
+              type="button"
+              onClick={() =>
+                runAction(
+                  () =>
+                    api.updateAtieConfig({
+                      activeTradeManagementEnabled: !(atieCfg.activeTradeManagementEnabled !== false),
+                    }),
+                  atieCfg.activeTradeManagementEnabled !== false
+                    ? 'Paused autonomous post-entry Active Trade Management'
+                    : 'Enabled 24/7 Active Trade Management (EV + Candlestick trailing/exits)'
+                )
+              }
+              className={`px-3 py-1.5 text-xs font-semibold rounded-md border whitespace-nowrap ${
+                atieCfg.activeTradeManagementEnabled !== false
+                  ? 'border-[var(--accent-teal)] text-[var(--accent-teal)] bg-[var(--accent-teal)]/10'
+                  : 'border-[var(--border-subtle)] text-[var(--text-secondary)] bg-[var(--bg-input)]'
+              }`}
+            >
+              Active Mgmt: {atieCfg.activeTradeManagementEnabled !== false ? 'ON' : 'OFF'}
             </button>
 
             <button
@@ -612,11 +636,50 @@ export function AtheerAiView() {
                 </div>
               </div>
 
+              {analysis.microstructure && (
+                <div className="pt-2.5 border-t border-[var(--border-subtle)] space-y-2">
+                  <div className="flex items-center justify-between gap-2 text-xs">
+                    <span className="inline-flex items-center gap-1.5 font-semibold text-[var(--text-primary)]">
+                      <CandleIcon className="w-3.5 h-3.5 text-[var(--accent-teal)]" />
+                      Candlestick Buyer–Seller Battle
+                    </span>
+                    <span className="font-mono text-[11px] font-bold text-[var(--accent-gold)] tabular-nums">
+                      {analysis.microstructure.battleVerdict} · {analysis.microstructure.momentumScore}/100
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-4 gap-2 text-[11px] font-mono tabular-nums">
+                    <div>
+                      <div className="text-[10px] text-[var(--text-muted)]">Body</div>
+                      <div className="font-semibold">{Math.round(analysis.microstructure.bodyRatio * 100)}%</div>
+                    </div>
+                    <div>
+                      <div className="text-[10px] text-[var(--text-muted)]">Upper Wick</div>
+                      <div className="font-semibold text-[var(--negative)]">
+                        {Math.round(analysis.microstructure.upperWickRatio * 100)}%
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-[10px] text-[var(--text-muted)]">Lower Wick</div>
+                      <div className="font-semibold text-[var(--positive)]">
+                        {Math.round(analysis.microstructure.lowerWickRatio * 100)}%
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-[10px] text-[var(--text-muted)]">Sweep</div>
+                      <div className="font-semibold truncate">{analysis.microstructure.liquiditySweep}</div>
+                    </div>
+                  </div>
+                  <div className="text-[11px] text-[var(--text-secondary)]">
+                    {analysis.microstructure.summary}
+                  </div>
+                </div>
+              )}
+
               {analysis.uncertaintyNotes.length > 0 && (
                 <div className="p-2.5 rounded bg-[var(--warning)]/10 border border-[var(--warning)]/30 space-y-1">
                   <div className="text-[11px] font-semibold text-[var(--warning)] flex items-center gap-1">
                     <AlertTriangle className="w-3.5 h-3.5" />
-                    Explicit Uncertainty & Limitations
+                    Explicit Uncertainty &amp; Limitations
                   </div>
                   <ul className="list-disc list-inside text-[11px] text-[var(--text-secondary)] space-y-0.5">
                     {analysis.uncertaintyNotes.map((u, idx) => (
@@ -848,6 +911,134 @@ export function AtheerAiView() {
           </div>
         </>
       )}
+
+      {/* Active Trade Management — Post-Entry Candlestick & EV Opportunity Matrix */}
+      <div className="bg-[var(--bg-surface)] border border-[var(--border-subtle)] rounded-lg overflow-hidden">
+        <div className="px-4 py-3 border-b border-[var(--border-subtle)] flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <div className="flex items-center gap-2">
+              <CandleIcon className="w-4 h-4 text-[var(--accent-teal)]" />
+              <h2 className="font-display text-sm font-semibold">
+                Active Trade Management — Hold EV vs Opportunity Cost ({env})
+              </h2>
+            </div>
+            <p className="text-[11px] text-[var(--text-secondary)]">
+              Evaluates open positions using buyer–seller candle microstructure, probabilistic target vs stop hit rates, monotonic ATR trailing stops, partial closes, and competing setup opportunity cost.
+            </p>
+          </div>
+          <button
+            type="button"
+            disabled={!sessionActive}
+            onClick={() =>
+              runAction(
+                () => api.getActiveTradeDecisions(),
+                'Refreshed adaptive post-entry EV & candlestick management evaluation'
+              )
+            }
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-md border border-[var(--accent-teal)] text-[var(--accent-teal)] hover:bg-[var(--accent-teal)]/10 disabled:opacity-40 whitespace-nowrap"
+          >
+            <RefreshCw className="w-3.5 h-3.5" />
+            Evaluate Open Positions
+          </button>
+        </div>
+        <div className="overflow-x-auto">
+          <table className="w-full text-xs">
+            <thead>
+              <tr className="text-[var(--text-muted)] border-b border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] text-left">
+                <th className="py-2.5 px-3 font-medium">Instrument</th>
+                <th className="py-2.5 px-3 font-medium">Candle Battle</th>
+                <th className="py-2.5 px-3 font-medium text-right">P(TP) / P(SL)</th>
+                <th className="py-2.5 px-3 font-medium text-right">Open R</th>
+                <th className="py-2.5 px-3 font-medium text-right">Hold EV</th>
+                <th className="py-2.5 px-3 font-medium text-right">Best Alt / Opp Cost</th>
+                <th className="py-2.5 px-3 font-medium">Recommended Action</th>
+                <th className="py-2.5 px-3 font-medium text-right">Execute</th>
+              </tr>
+            </thead>
+            <tbody>
+              {(snapshot.activeTradeDecisions ?? []).filter((d) => d.environment === env).length === 0 ? (
+                <tr>
+                  <td colSpan={8} className="py-7 text-center text-[var(--text-muted)]">
+                    No active trade EV evaluations yet. Open a position in {env} or click "Evaluate Open Positions".
+                  </td>
+                </tr>
+              ) : (
+                (snapshot.activeTradeDecisions ?? [])
+                  .filter((d) => d.environment === env)
+                  .map((dec) => (
+                    <tr key={dec.decisionId} className="border-b border-[var(--border-subtle)]/50">
+                      <td className="py-2.5 px-3 whitespace-nowrap">
+                        <div className="font-mono font-semibold">{dec.brokerEpic}</div>
+                        <div className="text-[10px] font-mono text-[var(--text-muted)]">
+                          {dec.direction} · {dec.assetClass}
+                        </div>
+                      </td>
+                      <td className="py-2.5 px-3 font-mono text-[11px]">{dec.microstructureVerdict}</td>
+                      <td className="py-2.5 px-3 text-right font-mono tabular-nums">
+                        <span className="text-[var(--positive)]">{Math.round(dec.probTargetHit * 100)}%</span>
+                        {' / '}
+                        <span className="text-[var(--negative)]">{Math.round(dec.probStopHit * 100)}%</span>
+                      </td>
+                      <td
+                        className={`py-2.5 px-3 text-right font-mono tabular-nums font-semibold ${
+                          dec.unrealizedR >= 0 ? 'text-[var(--positive)]' : 'text-[var(--negative)]'
+                        }`}
+                      >
+                        {dec.unrealizedR >= 0 ? '+' : ''}{dec.unrealizedR}R
+                      </td>
+                      <td
+                        className={`py-2.5 px-3 text-right font-mono tabular-nums font-semibold ${
+                          dec.expectedValueHoldR >= 0 ? 'text-[var(--positive)]' : 'text-[var(--negative)]'
+                        }`}
+                      >
+                        {dec.expectedValueHoldR >= 0 ? '+' : ''}{dec.expectedValueHoldR}R
+                      </td>
+                      <td className="py-2.5 px-3 text-right font-mono tabular-nums text-[11px]">
+                        {dec.bestAlternativeEpic
+                          ? `${dec.bestAlternativeEpic} (+${dec.bestAlternativeEvR}R · Cost ${dec.opportunityCostR}R)`
+                          : 'No superior alt'}
+                      </td>
+                      <td className="py-2.5 px-3">
+                        <div
+                          className={`font-mono text-[11px] font-bold ${
+                            dec.action === 'TAKE_PROFIT_NOW' || dec.action === 'PARTIAL_CLOSE'
+                              ? 'text-[var(--accent-gold)]'
+                              : dec.action === 'TRAIL_STOP'
+                              ? 'text-[var(--accent-teal)]'
+                              : dec.action === 'EXIT_FLAT'
+                              ? 'text-[var(--negative)]'
+                              : 'text-[var(--text-secondary)]'
+                          }`}
+                        >
+                          {dec.action} {dec.executed ? '· APPLIED' : ''}
+                        </div>
+                        <div className="text-[11px] text-[var(--text-secondary)] max-w-md">
+                          {dec.rationale}
+                        </div>
+                      </td>
+                      <td className="py-2.5 px-3 text-right whitespace-nowrap space-x-1">
+                        {dec.action !== 'HOLD' && !dec.executed && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              runAction(
+                                () => api.executeActivePositionAction(dec.positionId, dec.action as Exclude<typeof dec.action, 'HOLD'>),
+                                `Executed ${dec.action} on ${dec.brokerEpic}`
+                              )
+                            }
+                            className="px-2.5 py-1 rounded bg-[var(--accent-gold)] text-[var(--accent-gold-fg)] font-semibold text-[11px] whitespace-nowrap"
+                          >
+                            Apply {dec.action}
+                          </button>
+                        )}
+                      </td>
+                    </tr>
+                  ))
+              )}
+            </tbody>
+          </table>
+        </div>
+      </div>
 
       {/* ATIE Autonomous Decision & Execution Ledger */}
       <div className="bg-[var(--bg-surface)] border border-[var(--border-subtle)] rounded-lg overflow-hidden">

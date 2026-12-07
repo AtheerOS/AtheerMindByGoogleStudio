@@ -7,6 +7,7 @@ import {
   resolveEffectiveAllocationLimit,
   resolveInstrumentLeverage,
 } from './sizingAndFx.ts';
+import { floorToDealStep } from './sizingAndFx.ts';
 import type { PersistedState } from './store.ts';
 import {
   classifyRegimeAtIndex,
@@ -18,6 +19,10 @@ import {
   priceDecimals,
 } from './strategies.ts';
 import type {
+  ActiveTradeAction,
+  ActiveTradeDecision,
+  AssetClass,
+  AssetClassActiveSpec,
   AtieAgentReport,
   AtieAnalysisSnapshot,
   AtieOpportunityCheck,
@@ -25,17 +30,597 @@ import type {
   BrokerEnvironment,
   Candle,
   CandleResolution,
+  CandlestickMicrostructure,
   ChiefIntelligenceCycle,
   GeminiExecutiveBrief,
   Instrument,
   IntelligenceSkillId,
   MarketQuote,
+  MarketRegime,
   OrderDirection,
+  Position,
   SkillRunRecord,
   StrategyHealthRecord,
 } from './types.ts';
 
 export type { GeminiExecutiveBrief };
+
+export const ASSET_CLASS_ACTIVE_SPECS: Record<AssetClass, AssetClassActiveSpec> = {
+  CURRENCY: {
+    assetClass: 'CURRENCY',
+    atrTrailMultiplier: 1.5,
+    defaultCloseFraction: 0.5,
+    maxSpreadToAtr: 0.35,
+    minStopImprovementAtr: 0.1,
+    minProfitForTrailingR: 0.9,
+    oppCostSwitchThresholdR: 0.25,
+  },
+  COMMODITY: {
+    assetClass: 'COMMODITY',
+    atrTrailMultiplier: 1.8,
+    defaultCloseFraction: 0.5,
+    maxSpreadToAtr: 0.3,
+    minStopImprovementAtr: 0.1,
+    minProfitForTrailingR: 0.9,
+    oppCostSwitchThresholdR: 0.25,
+  },
+  CRYPTO: {
+    assetClass: 'CRYPTO',
+    atrTrailMultiplier: 2.2,
+    defaultCloseFraction: 0.4,
+    maxSpreadToAtr: 0.25,
+    minStopImprovementAtr: 0.12,
+    minProfitForTrailingR: 1.0,
+    oppCostSwitchThresholdR: 0.3,
+  },
+  INDEX: {
+    assetClass: 'INDEX',
+    atrTrailMultiplier: 1.6,
+    defaultCloseFraction: 0.5,
+    maxSpreadToAtr: 0.3,
+    minStopImprovementAtr: 0.1,
+    minProfitForTrailingR: 0.9,
+    oppCostSwitchThresholdR: 0.25,
+  },
+  INTEREST_RATE: {
+    assetClass: 'INTEREST_RATE',
+    atrTrailMultiplier: 1.4,
+    defaultCloseFraction: 0.5,
+    maxSpreadToAtr: 0.3,
+    minStopImprovementAtr: 0.08,
+    minProfitForTrailingR: 0.85,
+    oppCostSwitchThresholdR: 0.22,
+  },
+  EQUITY: {
+    assetClass: 'EQUITY',
+    atrTrailMultiplier: 1.7,
+    defaultCloseFraction: 0.5,
+    maxSpreadToAtr: 0.25,
+    minStopImprovementAtr: 0.1,
+    minProfitForTrailingR: 0.9,
+    oppCostSwitchThresholdR: 0.25,
+  },
+  ETF: {
+    assetClass: 'ETF',
+    atrTrailMultiplier: 1.6,
+    defaultCloseFraction: 0.5,
+    maxSpreadToAtr: 0.28,
+    minStopImprovementAtr: 0.1,
+    minProfitForTrailingR: 0.9,
+    oppCostSwitchThresholdR: 0.25,
+  },
+  BOND: {
+    assetClass: 'BOND',
+    atrTrailMultiplier: 1.3,
+    defaultCloseFraction: 0.5,
+    maxSpreadToAtr: 0.3,
+    minStopImprovementAtr: 0.08,
+    minProfitForTrailingR: 0.85,
+    oppCostSwitchThresholdR: 0.22,
+  },
+};
+
+export function getAssetClassActiveSpec(assetClass: AssetClass): AssetClassActiveSpec {
+  return ASSET_CLASS_ACTIVE_SPECS[assetClass] ?? ASSET_CLASS_ACTIVE_SPECS.COMMODITY;
+}
+
+/**
+ * Strictly causal (point-in-time) Candlestick Microstructure & Buyer-Seller Battle analyzer.
+ * Computes anatomy ratios, liquidity sweeps, and absorption without touching future bars (> idx).
+ */
+export function extractCandlestickMicrostructure(
+  candles: Candle[],
+  quote?: MarketQuote,
+  atr14?: number,
+  barIdx?: number
+): CandlestickMicrostructure {
+  const sorted = [...candles].sort(
+    (a, b) => Date.parse(a.timestamp) - Date.parse(b.timestamp)
+  );
+  if (sorted.length === 0) {
+    return {
+      timestamp: quote?.timestamp ?? new Date().toISOString(),
+      bodyRatio: 0,
+      upperWickRatio: 0,
+      lowerWickRatio: 0,
+      closePosInRange: 0.5,
+      signedBodyAtr: 0,
+      spreadToAtr: 0,
+      ret1Atr: 0,
+      ret5Atr: 0,
+      atrNorm: 0,
+      battleVerdict: 'DOJI_INDECISION',
+      liquiditySweep: 'NONE',
+      absorptionDetected: false,
+      momentumScore: 0,
+      summary: 'No completed candles available for microstructure extraction',
+    };
+  }
+
+  const targetIdx =
+    typeof barIdx === 'number'
+      ? Math.max(0, Math.min(sorted.length - 1, barIdx))
+      : Math.max(0, sorted.length - 2);
+  const bar = sorted[targetIdx];
+  const prev1 = sorted[Math.max(0, targetIdx - 1)];
+  const prev5 = sorted[Math.max(0, targetIdx - 5)];
+
+  const safeAtr =
+    atr14 && Number.isFinite(atr14) && atr14 > 0
+      ? atr14
+      : Math.max(bar.highBid - bar.lowBid, bar.closeBid * 0.003, 1e-6);
+  const range = Math.max(bar.highBid - bar.lowBid, 1e-8);
+  const body = Math.abs(bar.closeBid - bar.openBid);
+  const upperWick = Math.max(0, bar.highBid - Math.max(bar.openBid, bar.closeBid));
+  const lowerWick = Math.max(0, Math.min(bar.openBid, bar.closeBid) - bar.lowBid);
+
+  const bodyRatio = Number((body / range).toFixed(3));
+  const upperWickRatio = Number((upperWick / range).toFixed(3));
+  const lowerWickRatio = Number((lowerWick / range).toFixed(3));
+  const closePosInRange = Number(((bar.closeBid - bar.lowBid) / range).toFixed(3));
+  const signedBodyAtr = Number(((bar.closeBid - bar.openBid) / safeAtr).toFixed(3));
+  const spread = quote?.spread ?? Math.max(0, bar.closeAsk - bar.closeBid);
+  const spreadToAtr = Number((spread / safeAtr).toFixed(3));
+  const ret1Atr = Number(((bar.closeBid - prev1.closeBid) / safeAtr).toFixed(3));
+  const ret5Atr = Number(((bar.closeBid - prev5.closeBid) / safeAtr).toFixed(3));
+  const atrNorm = Number((safeAtr / Math.max(bar.closeBid, 1e-8)).toFixed(5));
+
+  // Liquidity sweep detection strictly against prior completed swing window [targetIdx-12, targetIdx)
+  let priorHigh = -Infinity;
+  let priorLow = Infinity;
+  const lookbackStart = Math.max(0, targetIdx - 12);
+  for (let k = lookbackStart; k < targetIdx; k++) {
+    priorHigh = Math.max(priorHigh, sorted[k].highBid);
+    priorLow = Math.min(priorLow, sorted[k].lowBid);
+  }
+
+  let liquiditySweep: CandlestickMicrostructure['liquiditySweep'] = 'NONE';
+  if (targetIdx >= 3) {
+    if (bar.lowBid < priorLow && closePosInRange >= 0.55 && bar.closeBid >= priorLow) {
+      liquiditySweep = 'BULL_SWEEP_REJECT';
+    } else if (bar.highBid > priorHigh && closePosInRange <= 0.45 && bar.closeBid <= priorHigh) {
+      liquiditySweep = 'BEAR_SWEEP_REJECT';
+    }
+  }
+
+  const bullAbsorption =
+    liquiditySweep === 'BULL_SWEEP_REJECT' || (lowerWickRatio >= 0.42 && closePosInRange >= 0.58);
+  const bearAbsorption =
+    liquiditySweep === 'BEAR_SWEEP_REJECT' || (upperWickRatio >= 0.42 && closePosInRange <= 0.42);
+  const absorptionDetected = bullAbsorption || bearAbsorption;
+
+  let battleVerdict: CandlestickMicrostructure['battleVerdict'] = 'BALANCED_CONTEST';
+  if (bullAbsorption && !bearAbsorption) {
+    battleVerdict = 'BUYER_ABSORPTION';
+  } else if (bearAbsorption && !bullAbsorption) {
+    battleVerdict = 'SELLER_ABSORPTION';
+  } else if (signedBodyAtr >= 0.32 && closePosInRange >= 0.64) {
+    battleVerdict = 'BUYER_DOMINANCE';
+  } else if (signedBodyAtr <= -0.32 && closePosInRange <= 0.36) {
+    battleVerdict = 'SELLER_DOMINANCE';
+  } else if (bodyRatio < 0.18) {
+    battleVerdict = 'DOJI_INDECISION';
+  }
+
+  const rawMomentum =
+    signedBodyAtr * 34 +
+    (closePosInRange - 0.5) * 42 +
+    ret1Atr * 16 +
+    ret5Atr * 7 +
+    (bullAbsorption ? 18 : bearAbsorption ? -18 : 0);
+  const momentumScore = Math.max(-100, Math.min(100, Math.round(rawMomentum)));
+
+  const summary = `${battleVerdict} (body ${(bodyRatio * 100).toFixed(0)}%, lowerWick ${(lowerWickRatio * 100).toFixed(0)}%, upperWick ${(upperWickRatio * 100).toFixed(0)}%, closePos ${(closePosInRange * 100).toFixed(0)}%${liquiditySweep !== 'NONE' ? `, ${liquiditySweep}` : ''})`;
+
+  return {
+    timestamp: bar.timestamp,
+    bodyRatio,
+    upperWickRatio,
+    lowerWickRatio,
+    closePosInRange,
+    signedBodyAtr,
+    spreadToAtr,
+    ret1Atr,
+    ret5Atr,
+    atrNorm,
+    battleVerdict,
+    liquiditySweep,
+    absorptionDetected,
+    momentumScore,
+    summary,
+  };
+}
+
+function roundToInstrumentTick(value: number, tickSize?: number): number {
+  if (!tickSize || !Number.isFinite(tickSize) || tickSize <= 0) {
+    return Number(value.toFixed(priceDecimals(value)));
+  }
+  const tickStr = tickSize.toString();
+  const decimals = tickStr.includes('.') ? Math.min(6, tickStr.split('.')[1].length) : 0;
+  return Number((Math.round(value / tickSize) * tickSize).toFixed(decimals));
+}
+
+/**
+ * Pure monotonic ATR-scaled trailing stop ratcheter obeying broker tick size and min stop distance.
+ * Never loosens an existing stop loss.
+ */
+export function computeRatchetedTrailingStop(params: {
+  direction: OrderDirection;
+  markPrice: number;
+  atr14: number;
+  currentStopLoss: number | null;
+  assetClass: AssetClass;
+  tickSize?: number;
+  minStopDistancePct?: number;
+  trailMultiplierOverride?: number;
+}): { suggestedStop: number | null; tightened: boolean } {
+  const {
+    direction,
+    markPrice,
+    atr14,
+    currentStopLoss,
+    assetClass,
+    tickSize,
+    minStopDistancePct = 0.05,
+    trailMultiplierOverride,
+  } = params;
+  if (!Number.isFinite(markPrice) || markPrice <= 0 || !Number.isFinite(atr14) || atr14 <= 0) {
+    return { suggestedStop: currentStopLoss, tightened: false };
+  }
+  const spec = getAssetClassActiveSpec(assetClass);
+  const trailMult = trailMultiplierOverride ?? spec.atrTrailMultiplier;
+  const minBrokerDist = markPrice * (minStopDistancePct / 100);
+  const trailDist = Math.max(atr14 * trailMult, minBrokerDist * 1.05);
+
+  const rawStop = direction === 'BUY' ? markPrice - trailDist : markPrice + trailDist;
+  const candidate = roundToInstrumentTick(rawStop, tickSize);
+  const validDist =
+    direction === 'BUY'
+      ? markPrice - candidate >= minBrokerDist
+      : candidate - markPrice >= minBrokerDist;
+  if (!validDist || candidate <= 0) {
+    return { suggestedStop: currentStopLoss, tightened: false };
+  }
+
+  if (currentStopLoss === null || !Number.isFinite(currentStopLoss)) {
+    return { suggestedStop: candidate, tightened: true };
+  }
+
+  const improvement =
+    direction === 'BUY' ? candidate - currentStopLoss : currentStopLoss - candidate;
+  const minImprovement = atr14 * spec.minStopImprovementAtr;
+  if (improvement >= minImprovement && improvement > 0) {
+    return { suggestedStop: candidate, tightened: true };
+  }
+  return { suggestedStop: currentStopLoss, tightened: false };
+}
+
+/**
+ * Quantizes partial-close order size to broker step size and rolls tiny remainders (< minDealSize)
+ * cleanly into a full position close so dust units are never stranded.
+ */
+export function quantizePartialCloseSize(params: {
+  openSize: number;
+  closeFraction: number;
+  minDealSize: number;
+  sizeIncrement: number;
+}): { closeSize: number; effectiveFraction: number; convertedToFullClose: boolean } {
+  const { openSize, closeFraction, minDealSize, sizeIncrement } = params;
+  const step = Math.max(1e-6, sizeIncrement || minDealSize || 0.01);
+  const safeMin = Math.max(step, minDealSize || step);
+  if (openSize <= safeMin) {
+    return { closeSize: openSize, effectiveFraction: 1, convertedToFullClose: true };
+  }
+
+  const clampedFrac = Math.min(1, Math.max(0.1, closeFraction));
+  const targetRaw = openSize * clampedFrac;
+  const quantized = floorToDealStep(targetRaw, step, openSize);
+  const remainder = Number((openSize - quantized).toFixed(6));
+
+  if (quantized < safeMin || remainder < safeMin || clampedFrac >= 0.99) {
+    return { closeSize: openSize, effectiveFraction: 1, convertedToFullClose: true };
+  }
+
+  return {
+    closeSize: quantized,
+    effectiveFraction: Number((quantized / openSize).toFixed(3)),
+    convertedToFullClose: false,
+  };
+}
+
+/**
+ * Evaluates an open position at time t using causal candlestick buyer-seller microstructure,
+ * current R-multiple progress, market regime, and competing setup opportunity cost to decide
+ * whether to HOLD, TRAIL_STOP, PARTIAL_CLOSE, TAKE_PROFIT_NOW, or EXIT_FLAT.
+ */
+export function evaluateActivePositionDecision(params: {
+  position: Position;
+  instrument: Instrument;
+  quote: MarketQuote | undefined;
+  candles: Candle[];
+  higherTfCandles?: Candle[];
+  bestAlternative?: { epic: string; expectedValueR: number } | null;
+  partialAlreadyTaken?: boolean;
+  holdingBars?: number;
+}): ActiveTradeDecision {
+  const {
+    position,
+    instrument,
+    quote,
+    candles,
+    bestAlternative,
+    partialAlreadyTaken = false,
+    holdingBars,
+  } = params;
+  const nowIso = new Date().toISOString();
+  const sorted = [...candles].sort(
+    (a, b) => Date.parse(a.timestamp) - Date.parse(b.timestamp)
+  );
+  const completedIdx = Math.max(0, sorted.length - 2);
+  const closes = sorted.map((c) => c.closeBid);
+  const emaFast = computeEMA(closes, 12);
+  const emaSlow = computeEMA(closes, 36);
+  const atrSeries = computeATR(sorted, 14);
+  const smaSeries = computeSMA(closes, 20);
+  const stdSeries = computeStdDev(closes, 20);
+  const reg = classifyRegimeAtIndex(
+    sorted,
+    emaFast,
+    emaSlow,
+    atrSeries,
+    smaSeries,
+    stdSeries,
+    completedIdx
+  );
+
+  const lastClose = sorted[completedIdx]?.closeBid ?? position.currentBid ?? position.entryPrice;
+  const atr14 =
+    atrSeries[completedIdx] ?? Math.max(lastClose * 0.005, instrument.spec.tickSize || 0.0001);
+  const micro = extractCandlestickMicrostructure(sorted, quote, atr14, completedIdx);
+  const spec = getAssetClassActiveSpec(instrument.assetClass);
+
+  const markPrice =
+    position.direction === 'BUY'
+      ? quote?.bid ?? position.currentBid ?? lastClose
+      : quote?.ask ?? position.currentAsk ?? lastClose;
+  const slOnRiskSide =
+    position.stopLoss !== null &&
+    Number.isFinite(position.stopLoss) &&
+    (position.direction === 'BUY'
+      ? position.stopLoss < position.entryPrice
+      : position.stopLoss > position.entryPrice);
+  const riskUnit = slOnRiskSide
+    ? Math.max(atr14 * 0.6, Math.abs(position.entryPrice - (position.stopLoss as number)))
+    : atr14 * spec.atrTrailMultiplier;
+
+  const directionalPnlDist =
+    position.direction === 'BUY'
+      ? markPrice - position.entryPrice
+      : position.entryPrice - markPrice;
+  const unrealizedR = Number((directionalPnlDist / Math.max(riskUnit, 1e-8)).toFixed(2));
+
+  const targetDist =
+    position.takeProfit !== null && Number.isFinite(position.takeProfit)
+      ? Math.abs(position.takeProfit - position.entryPrice)
+      : riskUnit * 2.1;
+  const targetR = Math.max(0.8, targetDist / Math.max(riskUnit, 1e-8));
+
+  const estimatedBarsHeld =
+    typeof holdingBars === 'number'
+      ? holdingBars
+      : Math.max(
+          1,
+          Math.round(
+            Math.max(0, Date.now() - Date.parse(position.openedAt)) / (15 * 60_000)
+          )
+        );
+
+  // Align directional candlestick & regime score with position side (+1 aligned, -1 opposing)
+  const dirSign = position.direction === 'BUY' ? 1 : -1;
+  const candleBiasAligned = (micro.momentumScore / 100) * dirSign;
+  const regimeAligned =
+    (position.direction === 'BUY' &&
+      (reg.regime === 'TRENDING_UP' ||
+        (reg.regime === 'BREAKOUT' && (emaFast[completedIdx] ?? 0) >= (emaSlow[completedIdx] ?? 0)))) ||
+    (position.direction === 'SELL' &&
+      (reg.regime === 'TRENDING_DOWN' ||
+        (reg.regime === 'BREAKOUT' && (emaFast[completedIdx] ?? 0) <= (emaSlow[completedIdx] ?? 0))));
+  const regimeOpposing =
+    (position.direction === 'BUY' && reg.regime === 'TRENDING_DOWN') ||
+    (position.direction === 'SELL' && reg.regime === 'TRENDING_UP');
+
+  const opposingAbsorption =
+    (position.direction === 'BUY' &&
+      (micro.battleVerdict === 'SELLER_ABSORPTION' ||
+        micro.liquiditySweep === 'BEAR_SWEEP_REJECT')) ||
+    (position.direction === 'SELL' &&
+      (micro.battleVerdict === 'BUYER_ABSORPTION' ||
+        micro.liquiditySweep === 'BULL_SWEEP_REJECT'));
+
+  const alignedAbsorption =
+    (position.direction === 'BUY' &&
+      (micro.battleVerdict === 'BUYER_ABSORPTION' ||
+        micro.liquiditySweep === 'BULL_SWEEP_REJECT')) ||
+    (position.direction === 'SELL' &&
+      (micro.battleVerdict === 'SELLER_ABSORPTION' ||
+        micro.liquiditySweep === 'BEAR_SWEEP_REJECT'));
+
+  const progressRatio = Math.min(1, Math.max(-0.8, unrealizedR / Math.max(targetR, 1)));
+  let probTargetHit =
+    0.44 +
+    progressRatio * 0.16 +
+    candleBiasAligned * 0.14 +
+    (regimeAligned ? 0.08 : regimeOpposing ? -0.16 : 0) +
+    (alignedAbsorption ? 0.06 : opposingAbsorption ? -0.14 : 0);
+  probTargetHit = Number(Math.min(0.9, Math.max(0.08, probTargetHit)).toFixed(3));
+
+  let probStopHit =
+    0.34 -
+    progressRatio * 0.12 -
+    candleBiasAligned * 0.12 +
+    (regimeOpposing ? 0.18 : regimeAligned ? -0.06 : 0) +
+    (opposingAbsorption ? 0.14 : 0);
+  probStopHit = Number(
+    Math.min(0.95 - probTargetHit, Math.max(0.05, probStopHit)).toFixed(3)
+  );
+
+  const trailCalc = computeRatchetedTrailingStop({
+    direction: position.direction,
+    markPrice,
+    atr14,
+    currentStopLoss: position.stopLoss,
+    assetClass: instrument.assetClass,
+    tickSize: instrument.spec.tickSize,
+    minStopDistancePct: instrument.spec.minStopDistancePct,
+  });
+
+  const managedStopForEv =
+    unrealizedR >= spec.minProfitForTrailingR &&
+    trailCalc.tightened &&
+    trailCalc.suggestedStop !== null
+      ? trailCalc.suggestedStop
+      : position.stopLoss;
+
+  const remainingUpsideR = Math.max(0.15, targetR - Math.max(0, unrealizedR));
+  const downsideRiskR =
+    managedStopForEv !== null
+      ? Math.max(
+          0.1,
+          Math.abs(markPrice - managedStopForEv) / Math.max(riskUnit, 1e-8)
+        )
+      : 1.0;
+  const spreadDragR =
+    riskUnit > 0
+      ? ((quote?.spread ?? Math.max(0, position.currentAsk - position.currentBid)) / riskUnit) *
+        0.5
+      : 0.05;
+  const holdingDragR = Math.min(0.12, estimatedBarsHeld * 0.004);
+
+  const expectedValueHoldR = Number(
+    (
+      probTargetHit * remainingUpsideR -
+      probStopHit * downsideRiskR -
+      spreadDragR -
+      holdingDragR
+    ).toFixed(3)
+  );
+
+  const bestAlternativeEpic =
+    bestAlternative && bestAlternative.epic !== position.brokerEpic
+      ? bestAlternative.epic
+      : null;
+  const bestAlternativeEvR = bestAlternativeEpic
+    ? Number(bestAlternative!.expectedValueR.toFixed(3))
+    : 0;
+  const opportunityCostR = Number(
+    Math.max(0, bestAlternativeEvR - Math.max(0, expectedValueHoldR)).toFixed(3)
+  );
+
+  const partialQuant = quantizePartialCloseSize({
+    openSize: position.size,
+    closeFraction:
+      spec.defaultCloseFraction + (opposingAbsorption ? 0.15 : 0),
+    minDealSize: instrument.spec.minDealSize,
+    sizeIncrement: instrument.spec.sizeIncrement,
+  });
+
+  let action: ActiveTradeAction = 'HOLD';
+  let suggestedStopLevel: number | null = position.stopLoss;
+  let suggestedCloseFraction = 0;
+  let suggestedCloseSize: number | null = null;
+  let rationale = `Structure aligned (${micro.battleVerdict}); holding with EV ${expectedValueHoldR >= 0 ? '+' : ''}${expectedValueHoldR}R.`;
+
+  const structuralInvalidation =
+    regimeOpposing &&
+    (opposingAbsorption || candleBiasAligned <= -0.35) &&
+    expectedValueHoldR < -0.08 &&
+    unrealizedR < 0.25;
+
+  const takeProfitSignal =
+    unrealizedR >= 0.7 &&
+    (opportunityCostR >= spec.oppCostSwitchThresholdR ||
+      (opposingAbsorption && expectedValueHoldR <= 0.08) ||
+      expectedValueHoldR <= -0.05);
+
+  const partialCloseSignal =
+    !partialAlreadyTaken &&
+    !partialQuant.convertedToFullClose &&
+    unrealizedR >= 1.15 &&
+    (opposingAbsorption || candleBiasAligned < 0.15 || unrealizedR >= targetR * 0.65);
+
+  if (structuralInvalidation) {
+    action = 'EXIT_FLAT';
+    suggestedCloseFraction = 1.0;
+    suggestedCloseSize = position.size;
+    rationale = `Structural invalidation: regime flipped (${reg.regime}) with opposing ${micro.battleVerdict} candle and negative hold EV (${expectedValueHoldR}R).`;
+  } else if (takeProfitSignal) {
+    action = 'TAKE_PROFIT_NOW';
+    suggestedCloseFraction = 1.0;
+    suggestedCloseSize = position.size;
+    rationale =
+      opportunityCostR >= spec.oppCostSwitchThresholdR && bestAlternativeEpic
+        ? `Rotating capital at +${unrealizedR}R: ${bestAlternativeEpic} offers +${bestAlternativeEvR}R vs current hold EV ${expectedValueHoldR}R (opp. cost ${opportunityCostR}R).`
+        : `Locking +${unrealizedR}R profit immediately on ${micro.battleVerdict} momentum stall (hold EV ${expectedValueHoldR}R).`;
+  } else if (partialCloseSignal) {
+    action = 'PARTIAL_CLOSE';
+    suggestedCloseFraction = partialQuant.effectiveFraction;
+    suggestedCloseSize = partialQuant.closeSize;
+    if (trailCalc.tightened && trailCalc.suggestedStop !== null) {
+      suggestedStopLevel = trailCalc.suggestedStop;
+    }
+    rationale = `Scaling out ${Math.round(partialQuant.effectiveFraction * 100)}% (${partialQuant.closeSize} units) at +${unrealizedR}R while leaving runner protected.`;
+  } else if (unrealizedR >= spec.minProfitForTrailingR && trailCalc.tightened && trailCalc.suggestedStop !== null) {
+    action = 'TRAIL_STOP';
+    suggestedStopLevel = trailCalc.suggestedStop;
+    rationale = `Ratcheting ${instrument.assetClass} ATR(${spec.atrTrailMultiplier}x) trailing stop to ${trailCalc.suggestedStop} at +${unrealizedR}R profit.`;
+  }
+
+  return {
+    decisionId: `atd-${crypto.randomBytes(4).toString('hex')}`,
+    positionId: position.positionId,
+    dealId: position.dealId,
+    environment: position.environment,
+    brokerEpic: position.brokerEpic,
+    assetClass: instrument.assetClass,
+    direction: position.direction,
+    action,
+    executed: false,
+    probTargetHit,
+    probStopHit,
+    unrealizedR,
+    holdingBars: estimatedBarsHeld,
+    expectedValueHoldR,
+    bestAlternativeEpic,
+    bestAlternativeEvR,
+    opportunityCostR,
+    suggestedStopLevel,
+    suggestedCloseFraction,
+    suggestedCloseSize,
+    microstructureVerdict: micro.battleVerdict,
+    rationale,
+    evaluatedAt: nowIso,
+  };
+}
 
 /**
  * Evaluates rolling strategy execution health and drift from real OMS/broker records.
@@ -211,7 +796,9 @@ export function runAtieAnalysis(params: {
     uncertaintyNotes.push('Market sits in a transitional regime with elevated whipsaw risk.');
   }
 
-  // Quantitative directional setup scoring across active market regimes
+  const micro = extractCandlestickMicrostructure(sorted, quote, curAtr, completedIdx);
+
+  // Quantitative directional setup scoring across active market regimes + candle microstructure
   let direction: OrderDirection | null = null;
   let score = 0;
   const zScore = sd > 0 && completedBar ? (completedBar.closeBid - mean) / sd : 0;
@@ -256,6 +843,21 @@ export function runAtieAnalysis(params: {
     } else if (slopeDelta < -0.55 && curRsi <= 46 && curRsi >= 28 && higherTfTrend !== 'UP') {
       direction = 'SELL';
       score = 67;
+    }
+  }
+
+  // Microstructure confirmation adjustment (reward aligned absorption/dominance, penalize liquidity traps)
+  if (direction === 'BUY') {
+    if (micro.battleVerdict === 'BUYER_ABSORPTION' || micro.battleVerdict === 'BUYER_DOMINANCE') {
+      score = Math.min(94, score + 6);
+    } else if (micro.liquiditySweep === 'BEAR_SWEEP_REJECT' || micro.battleVerdict === 'SELLER_ABSORPTION') {
+      score = Math.max(40, score - 12);
+    }
+  } else if (direction === 'SELL') {
+    if (micro.battleVerdict === 'SELLER_ABSORPTION' || micro.battleVerdict === 'SELLER_DOMINANCE') {
+      score = Math.min(94, score + 6);
+    } else if (micro.liquiditySweep === 'BULL_SWEEP_REJECT' || micro.battleVerdict === 'BUYER_ABSORPTION') {
+      score = Math.max(40, score - 12);
     }
   }
 
@@ -535,6 +1137,7 @@ export function runAtieAnalysis(params: {
         reg.rationale,
         `14-bar ATR ${curAtr.toFixed(dec)} (${atrPct}% of price) · ADX proxy ${reg.adxProxy}`,
         `Higher timeframe (${higherTfTrend}) · RSI(14) ${curRsi.toFixed(1)}`,
+        `Candle Battle: ${micro.summary}`,
       ],
       dataSources: [`Capital.com ${environment} /prices (${resolution})`],
     },
@@ -547,9 +1150,9 @@ export function runAtieAnalysis(params: {
         : 'No statistically significant directional edge on completed bar',
       findings: [
         `Mean Z-score ${zScore.toFixed(2)} SD · Spread drag ${spreadDragR.toFixed(2)}R`,
-        `Estimated reward/risk ratio: ${rrRatio}R`,
+        `Estimated reward/risk ratio: ${rrRatio}R · Micro momentum ${micro.momentumScore}/100`,
       ],
-      dataSources: ['Completed-bar OHLC indicator vectors'],
+      dataSources: ['Completed-bar OHLC & Candle Anatomy Vectors'],
     },
     {
       agent: 'StrategyEvaluation',
@@ -669,6 +1272,7 @@ export function runAtieAnalysis(params: {
       spreadToAtrPct,
       adxProxy: reg.adxProxy,
     },
+    microstructure: micro,
     verdict,
     verdictReason,
     proposal:

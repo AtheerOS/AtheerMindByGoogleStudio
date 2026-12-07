@@ -1,4 +1,6 @@
 import type {
+  ActiveTradeAction,
+  ActiveTradeDecision,
   AIProviderStatus,
   AssetClass,
   AtieAnalysisSnapshot,
@@ -260,6 +262,30 @@ export const api = {
       body: JSON.stringify({ stopLoss, takeProfit }),
     }),
 
+  partialClosePosition: (
+    positionId: string,
+    payload: { closeFraction?: number; closeSize?: number; allowFullFallback?: boolean }
+  ) =>
+    apiFetch<{ position: Position; closedSize: number; closedFull: boolean }>(
+      `/api/v1/positions/${encodeURIComponent(positionId)}/partial-close`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    ),
+
+  executeActivePositionAction: (
+    positionId: string,
+    action: Exclude<ActiveTradeAction, 'HOLD'>
+  ) =>
+    apiFetch<{ decision: ActiveTradeDecision; position: Position }>(
+      `/api/v1/positions/${encodeURIComponent(positionId)}/active-action`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ action }),
+      }
+    ),
+
   toggleStrategy: (strategyId: string, environment: BrokerEnvironment) =>
     apiFetch(`/api/v1/strategies/${encodeURIComponent(strategyId)}/toggle`, {
       method: 'POST',
@@ -328,6 +354,7 @@ export const api = {
         AtieAutonomousConfig,
         | 'enabled'
         | 'autoExecute'
+        | 'activeTradeManagementEnabled'
         | 'resolution'
         | 'maxConcurrentPositions'
         | 'cooldownMinutes'
@@ -339,6 +366,11 @@ export const api = {
       method: 'PUT',
       body: JSON.stringify(payload),
     }),
+
+  getActiveTradeDecisions: () =>
+    apiFetch<{ environment: BrokerEnvironment; decisions: ActiveTradeDecision[] }>(
+      '/api/v1/ai/active-management'
+    ),
 
   runAtieAutoCycle: () =>
     apiFetch<{ executed: number; evaluated: number; skipped?: string }>('/api/v1/ai/run-cycle', {

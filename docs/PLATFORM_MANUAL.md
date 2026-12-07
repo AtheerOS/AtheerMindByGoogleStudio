@@ -106,7 +106,54 @@ Open **Intelligence -> Atheer AI (ATIE)** to supervise autonomous analysis and e
 
 ---
 
-## 7. Quantitative Strategies & Walk-Forward Backtesting
+## 7. Causal Candlestick Buyer–Seller Battle Microstructure
+
+ATIE extracts point-in-time candlestick anatomy strictly on completed candles (`index t <= N - 2`), preventing future-bar leakage:
+
+- **Normalized Anatomy Ratios**:
+  - `bodyRatio = |Close - Open| / max(High - Low, 1e-8)`
+  - `upperWickRatio = (High - max(Open, Close)) / Range`
+  - `lowerWickRatio = (min(Open, Close) - Low) / Range`
+  - `closePosInRange = (Close - Low) / Range`
+  - `signedBodyAtr = (Close - Open) / ATR14`
+- **Liquidity Sweep & Absorption Verdicts**:
+  - `BULL_SWEEP_REJECT`: Price breaks below the prior 12-bar swing low yet closes back above that low with `closePosInRange >= 0.55` -> `+18` momentum bonus (`BUYER_ABSORPTION`).
+  - `BEAR_SWEEP_REJECT`: Price breaks above the prior 12-bar swing high yet closes back below that high with `closePosInRange <= 0.45` -> `-18` momentum penalty (`SELLER_ABSORPTION`).
+  - Composite `momentumScore` (`-100` to `+100`) feeds both new-entry gates and continuous active trade supervision.
+
+---
+
+## 8. 24/7 Adaptive Active Trade Management (`Hold EV` vs `Opportunity Cost`)
+
+When `activeTradeManagementEnabled` is ON, `PositionSupervisionEngine` continuously re-evaluates every open position against live quotes, completed candles, and competing watchlist setups:
+
+- **Hold Expected Value Equation**:
+  `EV_hold = P(Target) * RemainingUpside(R) - P(Stop) * DownsideRisk(R) - SpreadDrag(R) - HoldingDrag(R)`
+- **Opportunity Cost**:
+  `OpportunityCost(R) = max(0, BestAlternativeEV(R) - max(0, EV_hold))`
+- **Five Deterministic Actions**:
+  1. `EXIT_FLAT`: Structural regime flip + opposing candlestick absorption + negative hold EV.
+  2. `TAKE_PROFIT_NOW`: Unrealized profit `>= +0.7R` and either `OpportunityCost` exceeds the asset-class switch threshold or hold EV deteriorated (`<= -0.05R`).
+  3. `PARTIAL_CLOSE`: Unrealized profit `>= +1.15R` with stalling momentum or `>= 65%` target progress; quantizes scale-out size (`40%–65%`) to broker `sizeIncrement`, rolls tiny remainders cleanly to full close, and ratchets runner Stop-Loss.
+  4. `TRAIL_STOP`: Profit `>= minProfitForTrailingR`; monotonically ratchets Stop-Loss using asset-class `atrTrailMultiplier` (never loosens stops).
+  5. `HOLD`: Structure aligned and `EV_hold` remains competitive.
+
+| Asset Class | ATR Trail | Default Partial % | Max Spread/ATR | Trail Min Profit | Opp-Cost Switch |
+|---|---|---|---|---|---|
+| **CURRENCY (FX)** | `1.5x` | `50%` | `0.35` | `+0.90R` | `0.25R` |
+| **COMMODITY** | `1.8x` | `50%` | `0.30` | `+0.90R` | `0.25R` |
+| **CRYPTO** | `2.2x` | `40%` | `0.25` | `+1.00R` | `0.30R` |
+| **INDEX** | `1.6x` | `50%` | `0.30` | `+0.90R` | `0.25R` |
+| **INTEREST_RATE** | `1.4x` | `50%` | `0.30` | `+0.85R` | `0.22R` |
+| **EQUITY** | `1.7x` | `50%` | `0.25` | `+0.90R` | `0.25R` |
+| **ETF** | `1.6x` | `50%` | `0.28` | `+0.90R` | `0.25R` |
+| **BOND** | `1.3x` | `50%` | `0.30` | `+0.85R` | `0.22R` |
+
+> **Protective Precedence (`ADR-001`) & Hedging Guard**: Trailing stops, partial closes, and exits are risk-reducing operations and remain permitted even if Emergency New-Entry Halt or Daily Loss Caps are active. On Capital.com `DEMO`/`LIVE` accounts with `hedgingMode = true`, partial close refuses accidental opposing legs (use full close or ATR trailing).
+
+---
+
+## 9. Quantitative Strategies & Walk-Forward Backtesting
 
 - **Intelligence -> Strategies**: View strategy compatibility manifests, supported asset classes, regime filters, drift health (`HEALTHY`, `THROTTLED`, `PAUSED`), and arm/disarm strategies per environment.
 - **Intelligence -> Research & Backtest**: Run historical simulations on real Capital.com candles with:
@@ -117,9 +164,9 @@ Open **Intelligence -> Atheer AI (ATIE)** to supervise autonomous analysis and e
 
 ---
 
-## 8. Position Supervision, Audit & Emergency Controls
+## 10. Position Supervision, Audit & Emergency Controls
 
-- **Trading -> Positions**: Monitor real-time unrealized P&L, edit Stop-Loss / Take-Profit levels on Capital.com, perform partial or full closes, and configure automated **Breakeven Shift**, **Trailing Stop**, and **Max Holding Time** supervision.
+- **Trading -> Positions**: Monitor real-time unrealized P&L, edit Stop-Loss / Take-Profit levels on Capital.com, perform 1-click quantized `Partial 50%` or full closes, inspect Active AI (`EV / Action`) decisions, and configure automated **Breakeven Shift**, **Trailing Stop**, and **Max Holding Time** supervision.
 - **Operations -> Emergency Controls**:
   - **Global Entry Halt**: Immediately blocks all new Manual, Strategy, and ATIE entries.
   - **Flatten All Positions**: Closes all open positions in the active environment.
@@ -127,7 +174,9 @@ Open **Intelligence -> Atheer AI (ATIE)** to supervise autonomous analysis and e
 
 ---
 
-## 9. Complete Screen Directory
+## 11. Downloadable Visual Platform Guide & Screen Directory
+
+Open **Preferences -> Platform Manual** to explore interactive **Mermaid** architecture/sequence/state diagrams, bespoke architectural & candlestick illustrations, and click **Download Technical PDF Guide** to export `ATHEER-Trading-Pro-Complete-Technical-Guide.pdf`.
 
 - **WORKSPACE**: Overview, Trading Workspace, Capital.com CFDs, Advanced Charting, Workspace Manager, Workspace Editor
 - **TRADING**: Order Entry, Orders & Execution, Positions, Portfolio & Capital
@@ -137,7 +186,7 @@ Open **Intelligence -> Atheer AI (ATIE)** to supervise autonomous analysis and e
 
 ---
 
-## 10. Troubleshooting Matrix
+## 12. Troubleshooting Matrix
 
 | Symptom / Log Message | Root Cause | Resolution |
 |---|---|---|
@@ -145,5 +194,6 @@ Open **Intelligence -> Atheer AI (ATIE)** to supervise autonomous analysis and e
 | `RISK_BLOCKED: Max portfolio exposure exceeded` | Aggregate notional exceeds `Max Portfolio Exposure %` (e.g., `0.1 BTC` ~$9.5k = `95%` on `$10k` vs `35%` cap) | Use a smaller size down to broker `minDealSize` (e.g., `0.0001`–`0.05 BTC`) or adjust `Max Portfolio Exposure %` in **Risk Policy Settings** |
 | `CAPITAL_ALLOCATION_EXCEEDED` | Strict `ASSET_CLASS_BUDGETS` cap or high `Reserve Cash %` blocked margin allocation | Open **Trading & Automation -> Portfolio Capital Allocation**, switch to **Flexible Pool (100% Deployable)** or select a `100%` single-class preset |
 | `Max compliant size below broker minDealSize` | Account balance + risk caps yield a size smaller than Capital.com's `minDealSize` | Adjust Stop-Loss distance, select a smaller minimum-notional CFD, or adjust Risk/Exposure % caps |
+| `Hedging mode active on broker account` | Capital.com account has `hedgingMode = true`, preventing netting partial-close via opposite leg | Use **Full Close** or **Trail Stop**, or disable hedging mode in Capital.com account settings |
 | `LIVE execution disarmed` | Environment is `LIVE` and owner safety lock is disarmed | Open **Operations -> Paper / Demo / Live** and arm LIVE execution |
 | Default quantity won't save `0.0001` | Browser input step mismatch (resolved in current build) | Open **Trading & Automation -> Order Ticket Defaults** and enter any quantity `>= 0.0001` |

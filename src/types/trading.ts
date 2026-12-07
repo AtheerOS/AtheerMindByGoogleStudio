@@ -1,6 +1,9 @@
 export type {
+  ActiveTradeAction,
+  ActiveTradeDecision,
   AIProviderStatus,
   AssetClass,
+  AssetClassActiveSpec,
   AtieAgentName,
   AtieAgentReport,
   AtieAnalysisSnapshot,
@@ -22,6 +25,7 @@ export type {
   CalibrationBucket,
   Candle,
   CandleResolution,
+  CandlestickMicrostructure,
   CapitalAllocationConfig,
   CapitalAllocationMode,
   CapitalEnvironment,
