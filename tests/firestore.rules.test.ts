@@ -26,6 +26,7 @@ describe('Firestore Security Rules & Blueprint Contract (Dirty Dozen Invariants)
     expect(rulesSource).toContain('request.auth.token.email_verified == true');
     expect(rulesSource).toContain('request.auth.uid == userId');
     expect(rulesSource).toContain('resource.data.ownerId == request.auth.uid');
+    expect(rulesSource.match(/\(resource == null \|\| existing\(\)\.ownerId == request\.auth\.uid\)/g)?.length).toBe(4);
   });
 
   it('covers all collections declared in firebase-blueprint.json with matching match blocks', () => {

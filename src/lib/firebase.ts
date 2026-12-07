@@ -159,7 +159,7 @@ export async function saveCloudPreferences(
       prefs.defaultEnvironment === 'PAPER' || prefs.defaultEnvironment === 'LIVE'
         ? prefs.defaultEnvironment
         : 'DEMO',
-    defaultEpic: (prefs.defaultEpic || 'GOLD').slice(0, 64),
+    defaultEpic: (prefs.defaultEpic?.trim() || 'GOLD').slice(0, 64),
     defaultResolution: prefs.defaultResolution,
     compactDensity: Boolean(prefs.compactDensity),
     audioMuted: Boolean(prefs.audioMuted),

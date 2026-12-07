@@ -188,7 +188,7 @@ service cloud.firestore {
     }
 
     match /users/{userId}/preferences/{profileId} {
-      allow get: if isValidId(userId) && isValidId(profileId) && isOwner(userId) && existing().ownerId == request.auth.uid;
+      allow get: if isValidId(userId) && isValidId(profileId) && isOwner(userId) && (resource == null || existing().ownerId == request.auth.uid);
       allow list: if isValidId(userId) && isOwner(userId) && resource.data.ownerId == request.auth.uid;
       allow create: if isValidId(userId) &&
         isValidId(profileId) &&
@@ -217,7 +217,7 @@ service cloud.firestore {
     }
 
     match /users/{userId}/workspaces/{layoutId} {
-      allow get: if isValidId(userId) && isValidId(layoutId) && isOwner(userId) && existing().ownerId == request.auth.uid;
+      allow get: if isValidId(userId) && isValidId(layoutId) && isOwner(userId) && (resource == null || existing().ownerId == request.auth.uid);
       allow list: if isValidId(userId) && isOwner(userId) && resource.data.ownerId == request.auth.uid;
       allow create: if isValidId(userId) &&
         isValidId(layoutId) &&
@@ -245,7 +245,7 @@ service cloud.firestore {
     }
 
     match /users/{userId}/journal/{noteId} {
-      allow get: if isValidId(userId) && isValidId(noteId) && isOwner(userId) && existing().ownerId == request.auth.uid;
+      allow get: if isValidId(userId) && isValidId(noteId) && isOwner(userId) && (resource == null || existing().ownerId == request.auth.uid);
       allow list: if isValidId(userId) && isOwner(userId) && resource.data.ownerId == request.auth.uid;
       allow create: if isValidId(userId) &&
         isValidId(noteId) &&
@@ -274,7 +274,7 @@ service cloud.firestore {
     }
 
     match /users/{userId}/backtests/{runId} {
-      allow get: if isValidId(userId) && isValidId(runId) && isOwner(userId) && existing().ownerId == request.auth.uid;
+      allow get: if isValidId(userId) && isValidId(runId) && isOwner(userId) && (resource == null || existing().ownerId == request.auth.uid);
       allow list: if isValidId(userId) && isOwner(userId) && resource.data.ownerId == request.auth.uid;
       allow create: if isValidId(userId) &&
         isValidId(runId) &&
