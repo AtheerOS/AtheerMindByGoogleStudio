@@ -1,12 +1,15 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
+  FileCode2,
   GripVertical,
   LayoutGrid,
   Maximize2,
   Minimize2,
   Pin,
+  Play,
   Plus,
   Save,
+  Square,
   X,
 } from 'lucide-react';
 import { useTrading } from '../context/TradingContext.tsx';
@@ -17,6 +20,7 @@ import type {
   WorkspaceWidgetConfig,
 } from '../types/trading.ts';
 import { CandlestickChart } from './CandlestickChart.tsx';
+import { SkillEditor } from './SkillEditor.tsx';
 import { InfoTip, Tooltip } from './Tooltip.tsx';
 
 const WIDGET_LIBRARY: Array<{
@@ -43,6 +47,8 @@ export function DragDockWorkspace({ startInEditMode = false }: { startInEditMode
     runAction,
     notify,
     firebaseUser,
+    zenMode,
+    toggleZenMode,
   } = useTrading();
 
   const activeLayout = useMemo(() => {
@@ -59,6 +65,7 @@ export function DragDockWorkspace({ startInEditMode = false }: { startInEditMode
   const [draggedWidgetId, setDraggedWidgetId] = useState<string | null>(null);
   const [draggedNewType, setDraggedNewType] = useState<WorkspaceWidgetConfig['type'] | null>(null);
   const [hoveredZone, setHoveredZone] = useState<WorkspaceWidgetConfig['zone'] | null>(null);
+  const [skillEditorOpen, setSkillEditorOpen] = useState(false);
 
   useEffect(() => {
     setEditMode(startInEditMode);
@@ -574,12 +581,18 @@ export function DragDockWorkspace({ startInEditMode = false }: { startInEditMode
     );
   };
 
+  const skillsList = snapshot.skills ?? [];
+  const skillRt = snapshot.skillRuntime;
+  const activeSkillProfile = skillsList.find((s) => s.skillId === skillRt?.activeSkillId);
+
   return (
-    <div className="space-y-4">
+    <div dir="ltr" className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-[var(--border-subtle)]">
         <div>
           <h1 className="font-display text-xl font-bold text-[var(--text-primary)]">
-            {editMode ? 'Workspace Customization — Drag & Dock' : `Trading Workspace · ${layout.name}`}
+            {editMode
+              ? 'Workspace Customization — Drag & Dock'
+              : `Trading Workspace · ${layout.name}`}
           </h1>
           <p className="text-xs text-[var(--text-secondary)]">
             {layout.description} · Layout state stored independently of financial/risk policies.
@@ -608,6 +621,15 @@ export function DragDockWorkspace({ startInEditMode = false }: { startInEditMode
             dismissHint="Click Exit Edit Mode or Save Layout to put away the editor drawer."
             placement="bottom"
           />
+
+          <button
+            type="button"
+            onClick={toggleZenMode}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-primary)] hover:border-[var(--accent-gold)] whitespace-nowrap"
+          >
+            {zenMode ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
+            {zenMode ? 'Exit Zen' : 'Zen Focus'}
+          </button>
 
           <Tooltip
             title={editMode ? 'Close Layout Editor' : 'Customize Workspace'}
@@ -644,6 +666,98 @@ export function DragDockWorkspace({ startInEditMode = false }: { startInEditMode
           )}
         </div>
       </div>
+
+      {/* Live Skill & Daily Pips Cockpit Strip */}
+      {skillRt && (
+        <div className="bg-[var(--bg-surface)] border border-[var(--border-subtle)] rounded-lg px-4 py-2.5 flex flex-wrap items-center justify-between gap-3 text-xs">
+          <div className="flex flex-wrap items-center gap-3">
+            <label className="flex items-center gap-2">
+              <span className="text-[var(--text-muted)] whitespace-nowrap">Skill:</span>
+              <select
+                value={skillRt.activeSkillId}
+                onChange={(e) =>
+                  runAction(
+                    () => api.selectSkill({ skillId: e.target.value }),
+                    `Switched active skill to ${e.target.value}`
+                  )
+                }
+                className="px-2.5 py-1 rounded bg-[var(--bg-input)] border border-[var(--border-subtle)] font-mono text-xs"
+              >
+                {skillsList.map((sk) => (
+                  <option key={sk.skillId} value={sk.skillId}>
+                    {sk.title} ({sk.targetAsset})
+                  </option>
+                ))}
+              </select>
+            </label>
+
+            <span className="font-mono text-[var(--text-secondary)] tabular-nums">
+              Daily Pips:{' '}
+              <strong
+                className={
+                  skillRt.dailyPipsCollected >= 0
+                    ? 'text-[var(--positive)]'
+                    : 'text-[var(--negative)]'
+                }
+              >
+                {skillRt.dailyPipsCollected >= 0 ? '+' : ''}
+                {skillRt.dailyPipsCollected.toFixed(1)} Pips
+              </strong>
+            </span>
+
+            <span className="font-mono text-[var(--text-muted)] tabular-nums">
+              Trades {skillRt.dailyTradesCount}/{skillRt.maxDailyTrades} · {skillRt.lotMode}
+            </span>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setSkillEditorOpen(true)}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded border border-[var(--border-subtle)] bg-[var(--bg-input)] hover:border-[var(--accent-teal)] whitespace-nowrap"
+            >
+              <FileCode2 className="w-3.5 h-3.5 text-[var(--accent-teal)]" />
+              Edit Skill
+            </button>
+
+            <button
+              type="button"
+              onClick={() =>
+                runAction(
+                  () => api.toggleSkillBot(!skillRt.isBotActive),
+                  skillRt.isBotActive ? 'Paused Skill Bot' : 'Activated Skill Bot'
+                )
+              }
+              className={`inline-flex items-center gap-1.5 px-3 py-1 rounded font-semibold whitespace-nowrap ${
+                skillRt.isBotActive
+                  ? 'bg-[var(--negative)]/15 border border-[var(--negative)] text-[var(--negative)]'
+                  : 'bg-[var(--accent-gold)] text-[var(--accent-gold-fg)]'
+              }`}
+            >
+              {skillRt.isBotActive ? <Square className="w-3 h-3" /> : <Play className="w-3 h-3" />}
+              {skillRt.isBotActive ? 'Stop Bot' : 'Start Bot'}
+            </button>
+          </div>
+
+          {skillRt.lastAiReasoning && (
+            <div className="w-full pt-2 border-t border-[var(--border-subtle)]/60 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+              <span className="text-[var(--text-secondary)]">
+                <strong className="text-[var(--accent-gold)] font-mono mr-1.5">
+                  [{skillRt.lastDecisionAction}]
+                </strong>
+                {skillRt.lastAiReasoning}
+              </span>
+              {skillRt.lastSmcSummary && (
+                <span className="font-mono text-[var(--text-muted)] tabular-nums">
+                  Spread {skillRt.lastSmcSummary.spreadPips}p · FVG {skillRt.lastSmcSummary.fvgs.length} · OB{' '}
+                  {skillRt.lastSmcSummary.orderBlocks.length}
+                  {skillRt.lastSmcSummary.pivots.isTrendExplosion ? ' · TREND EXPLOSION LOCK' : ''}
+                </span>
+              )}
+            </div>
+          )}
+        </div>
+      )}
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
         {editMode && (
@@ -724,6 +838,14 @@ export function DragDockWorkspace({ startInEditMode = false }: { startInEditMode
           )}
         </div>
       </div>
+
+      {skillEditorOpen && skillRt && (
+        <SkillEditor
+          skillId={skillRt.activeSkillId}
+          initialSkill={activeSkillProfile}
+          onClose={() => setSkillEditorOpen(false)}
+        />
+      )}
     </div>
   );
 }

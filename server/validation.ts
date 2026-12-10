@@ -56,16 +56,30 @@ export const submitOrderSchema = riskPreflightSchema;
 export const amendPositionSchema = z.object({
   stopLoss: z.number().finite().positive().nullable(),
   takeProfit: z.number().finite().positive().nullable(),
+  idempotencyKey: z.string().trim().min(4).max(128).optional(),
+});
+
+export const closePositionSchema = z.object({
+  idempotencyKey: z.string().trim().min(4).max(128).optional(),
 });
 
 export const partialCloseSchema = z.object({
   closeFraction: z.number().finite().min(0.05).max(1).optional(),
   closeSize: z.number().finite().positive().optional(),
   allowFullFallback: z.boolean().optional(),
+  idempotencyKey: z.string().trim().min(4).max(128).optional(),
 });
 
 export const activePositionActionSchema = z.object({
-  action: z.enum(['TRAIL_STOP', 'PARTIAL_CLOSE', 'TAKE_PROFIT_NOW', 'EXIT_FLAT']),
+  action: z.enum([
+    'PROTECT_PROFIT',
+    'TRAIL_STOP',
+    'PARTIAL_CLOSE',
+    'EARLY_EXIT',
+    'STRUCTURAL_EXIT',
+    'OPPORTUNITY_ROTATION',
+    'EMERGENCY_EXIT',
+  ]),
 });
 
 export const authorizationScopeSchema = z.object({
@@ -134,6 +148,32 @@ export const atieAnalyzeSchema = z.object({
   resolution: resolutionSchema.optional(),
 });
 
+export const automatedUniverseSchema = z.object({
+  environment: environmentSchema.optional(),
+  epics: z
+    .array(z.string().trim().min(1).max(64))
+    .max(200)
+    .transform((arr) => Array.from(new Set(arr.map((e) => e.toUpperCase())))),
+});
+
+export const atieConfigUpdateSchema = z.object({
+  enabled: z.boolean().optional(),
+  autoExecute: z.boolean().optional(),
+  activeTradeManagementEnabled: z.boolean().optional(),
+  resolution: resolutionSchema.optional(),
+  maxConcurrentPositions: z.number().int().min(1).max(10).optional(),
+  cooldownMinutes: z.number().finite().min(1).max(240).optional(),
+  environment: environmentSchema.optional(),
+  monitoredEpics: z.array(z.string().trim().min(1).max(64)).max(200).optional(),
+  automatedEpicsByEnv: z
+    .object({
+      PAPER: z.array(z.string().trim().min(1).max(64)).max(200).optional(),
+      DEMO: z.array(z.string().trim().min(1).max(64)).max(200).optional(),
+      LIVE: z.array(z.string().trim().min(1).max(64)).max(200).optional(),
+    })
+    .optional(),
+});
+
 export const aiProposeOrderSchema = z.object({
   epic: z.string().trim().min(1),
   direction: orderDirectionSchema,
@@ -168,6 +208,95 @@ export const emergencyActionSchema = z.object({
   reason: z.string().trim().max(240).optional(),
 });
 
+export const paperCashflowSchema = z.object({
+  type: z.enum(['DEPOSIT', 'WITHDRAWAL']),
+  amount: z.number().finite().positive('amount must be greater than 0').max(100_000_000),
+  note: z.string().trim().max(160).optional(),
+});
+
+export const skillSelectSchema = z.object({
+  skillId: z.string().trim().regex(/^[a-z0-9_-]{1,64}$/i, 'Invalid skillId format'),
+  targetEpic: z.string().trim().min(1).max(64).optional(),
+  lotMode: z.enum(['FIXED_MIN_LOT', 'COMPOUNDING']).optional(),
+  maxDailyTrades: z.number().int().min(1).max(200).optional(),
+  maxSpreadPips: z.number().finite().min(0.2).max(100).optional(),
+});
+
+export const skillSaveSchema = z.object({
+  content: z.string().min(20, 'Skill instructions cannot be empty').max(64_000),
+});
+
+export const skillEvaluateSchema = z.object({
+  epic: z.string().trim().min(1).max(64).optional(),
+  resolution: resolutionSchema.optional(),
+  executeSignal: z.boolean().optional(),
+  preferGemini: z.boolean().optional(),
+});
+
+export const skillToggleSchema = z.object({
+  isBotActive: z.boolean(),
+});
+
+export const demoTopUpSchema = z.object({
+  environment: z.enum(['PAPER', 'DEMO']).default('DEMO'),
+  amountUsd: z.number().finite().positive().max(10_000_000),
+  accountId: z.string().trim().min(1).max(64).optional(),
+  note: z.string().trim().max(180).optional(),
+});
+
+export const quickCalcSchema = z.object({
+  environment: environmentSchema.optional(),
+  accountId: z.string().trim().min(1).max(64).optional(),
+  epic: z.string().trim().min(1).max(64),
+  direction: orderDirectionSchema,
+  riskMode: z.enum(['PCT', 'CASH']),
+  riskValue: z.number().finite().positive().max(10_000_000),
+  entryPrice: z.number().finite().positive().optional(),
+  stopLoss: z.number().finite().positive(),
+  takeProfit: z.number().finite().positive(),
+});
+
+export const skillArchitectSchema = z.object({
+  prompt: z.string().trim().min(10, 'Describe strategy logic in at least 10 characters').max(2000),
+  skillId: z
+    .string()
+    .trim()
+    .regex(/^[a-z0-9_-]{1,64}$/i)
+    .optional(),
+  targetAsset: z.string().trim().min(1).max(32).optional(),
+  horizon: z.enum(['SCALP', 'INTRADAY', 'SWING']).optional(),
+});
+
+export const skillAutonomySchema = z.object({
+  skillId: z.string().trim().regex(/^[a-z0-9_-]{1,64}$/i),
+  autonomyMode: z.enum(['OFF', 'SHADOW', 'CO_PILOT', 'AUTO']),
+});
+
+export const conflictPolicySchema = z.object({
+  conflictPolicy: z.enum([
+    'DOMINANT_CONVICTION_SIZE_HAIRCUT',
+    'STRICT_CONSENSUS_FLAT',
+    'HEDGED_SUBACCOUNT_ISOLATION',
+  ]),
+});
+
+export const laserFocusSchema = z.object({
+  enabled: z.boolean(),
+  epic: z.string().trim().min(1).max(64).optional(),
+});
+
+export const coPilotResolveSchema = z.object({
+  decision: z.enum(['APPROVE', 'APPROVE_HALF', 'DISMISS']),
+});
+
+export const telegramCommandSchema = z.object({
+  command: z.string().trim().min(1).max(256),
+});
+
+export const referenceFeedToggleSchema = z.object({
+  enabled: z.boolean(),
+});
+
 export function parseRequestBody<T>(
   schema: z.ZodType<T>,
   req: Request,
@@ -185,3 +314,5 @@ export function parseRequestBody<T>(
   }
   return parsed.data;
 }
+
+

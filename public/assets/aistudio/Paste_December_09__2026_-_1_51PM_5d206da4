@@ -1,0 +1,228 @@
+ATHEER Trading Pro is specified as an exclusively English-language (en-US / en-GB ISO-compliant), ultra-low-latency, institutional-grade quantitative Contract for Difference (CFD) workstation integrated with Capital.com. All references to Arabic localization, Right-to-Left (RTL) layout mirroring, and multi-language translation engines are permanently deprecated and excised from the system scope.
+Below is the complete, unambiguous, code-free 6-Document Master Engineering Blueprint (Version 4.0.0 — English-Only Canonical Baseline), unifying the ultra-low-latency real-time streaming architecture with all functional, structural, UI/UX, risk, cognitive, and operational specifications.
+
+1. Product Requirements Document (PRD)
+
+Document ID: ATHEER-PRD-001 | Version: 4.0.0 (Canonical English-Only Baseline) | Status: Approved for Construction
+
+1.1 Overarching Product Vision & Scope
+
+ATHEER Trading Pro is a private, ultra-low-latency, web-based quantitative Contract for Difference (CFD) trading workstation integrated directly with Capital.com across seven asset classes: Foreign Exchange (FX), Commodities, Cryptocurrencies, Equity Indices, Interest Rates, Individual Equities, and Sovereign Bonds.
+The platform is engineered as a hybrid deterministic-cognitive workstation that enforces a strict architectural separation between:
+1. Deterministic Sub-Millisecond Reflexes: Zero-polling real-time WebSocket ingestion, lock-free tick ring buffers, token-bucket rate-limit scheduling, mathematical pre-trade risk gating (RiskWarden), and sub-5ms active position exit supervision.
+2. Asynchronous Cognitive Intelligence: Multi-agent market regime classification, structural setup discovery, cross-asset correlation critique, and four-stage thesis conflict adjudication operating off the critical execution path.
+Language & Locale Invariant: English is the primary, sole, and immutable language for the entire ATHEER Trading Pro ecosystem—encompassing all user interface labels, tooltips, telemetry banners, Telegram bot commands, forensic audit narratives, configuration keys, programmatic identifiers, database schemas, and skill manifests. No multi-language switching, Arabic (ar) dictionaries, or Right-to-Left (RTL) layout inversion mechanisms shall exist in the codebase or user interface.
+
+1.2 Target User Personas & Operating Modes
+
+• Discretionary & Assisted Trader (MANUAL & CO-PILOT Modes): Executes high-precision intraday, scalping, and swing trades using the QuickCalc sizing ticket and draggable on-chart Entry, Stop Loss (SL), and Take Profit (TP) handles; reviews CO-PILOT multi-agent trade proposals via the workstation or Telegram; and audits closed positions via forensic Trade Dossiers.
+• Quantitative & Skill Author (ATHEER Studio): Authors, validates, backtests, parameter-tunes, and hot-swaps modular analytical, cognitive, execution, and risk-overlay plugins inside the integrated ATHEER Studio IDE or via the Natural-Language Skill Architect.
+• Risk & Account Supervisor: Governs isolated Capital.com DEMO, LIVE, and financial sub-accounts; calibrates the Risk Warden constitution; monitors acoustic and external telemetry alerts; executes emergency flatten protocols; and verifies daily $0.00-variance double-entry General Ledger reconciliations.
+
+1.3 Comprehensive Functional Requirements & Acceptance Criteria
+
+
+ID	Domain	Functional Requirement & Measurable Acceptance Criteria
+FR-01	Broker & Multi-Account Isolation	Maintain parallel AES-256-GCM encrypted credential vaults for Capital.com DEMO and LIVE environments; discover and switch financial sub-accounts (CST and X-SECURITY-TOKEN session lifecycle); execute Demo balance top-ups (POST /api/v1/accounts/topUp); enforce strict visual and order-routing isolation so Demo operations cannot cross-contaminate Live sub-accounts.
+FR-02	Ultra-Low-Latency Streaming & Custom Charting Engine	Ingest real-time tick quotes via sharded Capital.com WebSockets (<= 40 instruments per socket) with zero REST price polling; render Japanese candlesticks and Heikin-Ashi charts at 60–120 FPS via a 4-layer WebGL2 / Canvas2D engine backed by WebWorkers; support interactive draggable Entry, SL, and TP lines; natively compute and render Order Blocks, Fair Value Gaps (FVGs), Breaker Blocks, and Liquidity Sweeps.
+FR-03	OTC Volume Synthesis & Reference Feed Fusion	Synthesize institutional liquidity proxies from Capital.com's OTC quote stream via Quote Arrival Intensity (Hawkes tick rate), Directional Tick Delta (Synthetic Cumulative Volume Delta / synth_cvd), and Spread-Adjusted Liquidity Stress; optionally fuse pluggable read-only reference volume feeds (REF_FUTURES from CME, REF_CRYPTO from major spot exchanges) using basis-normalized symbol mapping.
+FR-04	QuickCalc Dynamic Execution Ticket	Automatically calculate and populate valid broker lot/contract sizes from user-defined risk budgets (% of sub-account equity or fixed account currency) and stop-loss distance; snap sizes downward to instrument stepSize and clamp to minDealSize; update Max Loss, Projected Profit, Reward-to-Risk (R:R), Required Margin, Spread Cost, and overnight swap/GSLO advisories within < 16 ms of any price or parameter change.
+FR-05	Modular Skills & Multi-Agent Cognitive Swarm	Support hot-swappable strategy and analytical plugins across BACKTEST, SHADOW, CO-PILOT, and AUTO execution modes; adjudicate competing proposals via a deterministic 4-stage pipeline (Horizon Triage, Regime-Gated MoE Weighting, Cross-Asset Critique, and Workspace Resolution Policy); render suppressed rival theses as ghosted chart blueprints with full rejection diagnostics.
+FR-06	High-Velocity Scalping & Single-Asset Focus Mode	Prioritize tick arrival velocity and liquidity shifts over static wall-clock intervals while enforcing Alpha Decay timeouts; provide Single-Asset "Laser Focus" mode allocating 100% of outbound order-burst token capacity and multi-resolution tick/range/sub-minute aggregation (1s, 5s, 15s, 1m) to one primary epic alongside 2–3 cross-asset sentinels; enforce Spread-to-Target gating and three-tier automated exit supervision.
+FR-07	Multi-Year Historical Data Warehouse	Persist 1–3+ years of multi-resolution market bars (1m to 1D) and raw tick streams across Hot (in-memory ring buffer), Warm (TimescaleDB), and Cold (Apache Parquet) storage tiers with automated gap detection and rate-limit-compliant REST backfill healing.
+FR-08	Double-Entry General Ledger & Forensic Dossiers	Maintain an immutable double-entry General Ledger (1010 Cash, 1020 Encumbered Margin, 1030 Unrealized PnL, 3010 Principal Capital, 4010/5010 Realized PnL, 5020 Swaps, 5030 Fees) synchronized with Funds, Orders, and Trades histories; generate an immutable forensic TradeDossier ("Black Box") for every trade capturing execution authority, entry rationale, MAE/MFE, mid-trade modifications, and exit causation.
+FR-09	Sensory Telemetry, Telegram & Workspace Customization	Deliver zero-latency Web Audio API synthesized acoustic cues, 250 ms-delayed progressive-disclosure English tooltips, and bidirectional English Telegram bot integration (rendered chart snapshots, inline CO-PILOT approval buttons, /status, /pause_all, /flatten, /topup_demo); support 12 customizable Market Discovery sub-views, comprehensive Analysis attribution dashboards, and English-only user preferences.
+
+
+1.4 Non-Functional Requirements & Service Level Agreements (SLAs)
+
+• Fast-Loop Internal Execution Latency: < 5 ms (p99) measured from Capital.com WebSocket frame receipt through RiskWarden evaluation and active position exit trigger dispatch.
+• UI Rendering Frame Rate: Sustained 60–120 FPS panning, zooming, and crosshair tracking across 100,000+ loaded historical bars with zero main-thread garbage collection stalls.
+• Stale-Feed Fail-Closed Threshold: 2,000 ms (2.0 seconds) maximum allowable quote silence on any subscribed instrument before RiskWarden marks the feed STALE / DEGRADED, raises an immediate alert, and blocks all new speculative order entries.
+• Server-Side Autonomy Continuity: Closing the web browser or losing client network connectivity shall have zero impact on server-side Rust supervision of active stop-losses, breakeven shields, momentum-decay trailing stops, or daily drawdown lockouts.
+• Financial & Cryptographic Precision: Zero IEEE 754 floating-point drift in financial calculations (enforced via 10^8-scaled int64 fixed-point arithmetic and NUMERIC(20,8) SQL columns), UUIDv7 idempotency keys on all order mutations, and AES-256-GCM envelope encryption for all stored broker secrets.
+
+2. System Architecture Document (SAD)
+
+Document ID: ATHEER-SAD-002 | Version: 4.0.0 (Canonical English-Only Baseline) | Status: Baseline
+
+2.1 Architectural Style & SOLID / OOP Engineering Principles
+
+ATHEER implements an event-driven, bifurcated polyglot microservices architecture combining a deterministic low-latency systems core (Rust) with an orchestration gateway (Go), a quantitative/cognitive swarm engine (Python 3.12+ + ONNX + WASM), and a GPU-accelerated workstation client (TypeScript + React 19 + WebGL2).
+Object-Oriented Programming (OOP), trait composition, and SOLID design principles are applied rigorously at service and module boundaries while preserving zero-allocation, cache-friendly execution on hot tick paths:
+• Single Responsibility Principle (SRP): Isolated components govern discrete operational domains—CapitalSessionManager (authentication and 10-minute keep-alive), PriorityRateLimiter (token-bucket traffic shaping), RiskWarden (pre-trade mathematical firewall), ConflictAdjudicator (multi-skill thesis arbitration), LedgerJournalWriter (atomic double-entry commits), and CandlestickLayerRenderer (dedicated canvas layer rasterization).
+• Open/Closed Principle (OCP): New analytical indicators, cognitive playbooks, chart overlays, or external reference volume adapters (REF_FUTURES, REF_CRYPTO) extend platform capabilities by implementing standardized plugin contracts (Skill, ChartOverlay, MarketDataSource) without altering core routing or ledger engines.
+• Liskov Substitution Principle (LSP): Live Capital.com gateways, Demo adapters, and deterministic historical replay harnesses adhere strictly to identical behavioral contracts (idempotent order submission, stop-distance validation, deterministic error codes).
+• Interface Segregation Principle (ISP): Broker integrations are decomposed into narrow role interfaces (QuoteStreamer, OrderRouter, AccountBalanceReader, HistoryBackfiller).
+• Dependency Inversion Principle (DIP): Core trading and risk domains depend exclusively on abstract event streams and repository traits rather than concrete HTTP, SQL, or browser APIs, guaranteeing deterministic historical replay and isolated verification.
+
+2.2 Polyglot Microservices Topology & Data Flow
+
+Show Code
+Download diagram SVG
+
+2.3 Four Mechanisms Guaranteeing Real-Time Speed & Zero Throttling
+
+1. Zero-Polling Real-Time Streaming (Rust Execution Core): Eliminates REST price polling entirely by maintaining persistent, sharded WebSocket connections (wss://https://backend-capital.com, maximum 40 instruments per socket). Incoming quotes are written into lock-free ring buffers and evaluated within < 5 ms (p99).
+2. Bifurcated Execution ("Reflexes" vs. "Cognition"): Asynchronous LLM and multi-agent evaluations (250 ms – 5 s, operating at 0.2–5 cycles/sec on bar closes or regime shifts) execute on a decoupled Cognitive Loop. They never block incoming quote ingestion, chart delta broadcasts, or P0 deterministic stop-loss/trailing exits.
+3. High-FPS Browser Workstation (60–120 FPS): Background WebWorkers manage typed binary ring buffers (Float64Array) and execute QuickCalc sizing math off the main thread. Delta-compressed quote batches (15–60 batches/sec, 10–120 KB/sec) drive a 4-layer WebGL2 / Canvas2D rendering pipeline:
+	• Layer 0: Static gridlines, session watermarks, and price/time axes.
+	• Layer 1: GPU-instanced Japanese candlesticks, Heikin-Ashi bars, and volume/CVD histograms.
+	• Layer 2: Native algorithmic structures (Order Blocks, FVGs, Liquidity Sweeps) and ghosted rival skill blueprints.
+	• Layer 3: 120 FPS interactive crosshair, live price callouts, and draggable Entry, SL, and TP handles.
+4. Built-In Stale-Feed Protection & Priority Traffic Shaping: If any subscribed quote stream exceeds 2,000 ms without a tick or heartbeat, RiskWarden marks the feed STALE and blocks new speculative entries (Fail-Closed). Outbound REST requests pass through a PriorityRateLimiter honoring Capital.com's limits (10 req/s general, 1 req/0.1s order bursts, 1 req/s session creation) across strict priority tiers (P0_RISK_EXIT, P1_ENTRY, P2_MAINTENANCE).
+
+2.4 Design System & Workstation User Interfaces (Screens)
+
+ATHEER enforces an Obsidian Institutional design philosophy engineered for sustained visual clarity, high information density, and zero cognitive clutter:
+• Color Architecture: Deep Obsidian primary canvas (#0B0E14), elevated panels (#131722) bounded by 1px solid #1E2433 hairline borders, Muted Emerald Mint (#00C896) for Bullish/Long vectors, Crimson Coral (#FF4976) for Bearish/Short vectors, and Electric Cobalt (#3B82F6) / Neural Violet (#8B5CF6) reserved strictly for Cognitive AI telemetry. LIVE accounts display an Emerald/Obsidian badge with a hardware-style safety lock; DEMO accounts display a high-contrast Amber/Gold border accent and badge.
+• Typography & Progressive Disclosure: Inter UI typography paired with JetBrains Mono (font-variant-numeric: tabular-nums) to prevent horizontal digit jitter. The primary viewport enforces 75% Chart Dominance with 250 ms-delayed contextual tooltips and explicit keyboard shortcuts (Alt+1..3, Alt+B, Alt+S, Shift+F, Cmd/Ctrl+K).
+• Six Core Workstation Screens (Strictly English):
+	1. Screen 1 — Primary Live Trading & Cognitive Workstation (Alt+1): Top telemetry bar (instrument selector, timeframe bar, active regime pill, DEMO/LIVE sub-account switcher, WebSocket millisecond latency badge, RISK WARDEN: ARMED indicator, acoustic mute matrix); 4-layer WebGL2/Canvas2D chart; Right Contextual Dock housing the QuickCalc Order Ticket and Live Agent Mind Stream; Collapsible Bottom Drawer (Positions, Working Orders, Skills & Agents, General Ledger & Trade Journal, Alerts & System Logs).
+	2. Screen 2 — Market Discovery & Customise Screen Hub: Secondary navigation across 12 focused discovery views (Discover, Favourites, Markets, Indices, Prices, Alerts, Most Traded, Portfolio, Most Volatile, Biggest Movers, Curated Watchlists, News) paired with a slide-out Customise Screen drawer supporting module visibility toggles, card density (Compact, Standard, Detailed), drag-and-drop section reordering, and named workspace presets.
+	3. Screen 3 — Skills Registry & ATHEER Studio IDE (Alt+2): Left pane displaying the Skill Registry, mode selectors (OFF, SHADOW, CO-PILOT, AUTO), sub-account assignments, live Sharpe/PnL metrics, and the 4-stage Conflict Adjudication Log; Right pane providing an integrated code and skill.yaml manifest editor, live parameter sliders, zero-repainting static validation diagnostics, Natural-Language Skill Architect prompt bar, and deterministic historical backtest runner.
+	4. Screen 4 — Multi-Account, General Ledger & Risk Constitution Center (Alt+3): Manages dual DEMO/LIVE encrypted credentials, sub-account discovery, Demo balance top-ups, hardware-style Risk Warden Constitution controls, 3-year TimescaleDB/Parquet historical sync health, and cross-linked General Ledger, Funds History, Order History, Trades History, and forensic TradeDossier ("Black Box") inspectors with CSV, Excel (.xlsx), and PDF exports.
+	5. Screen 5 — Performance Analysis & Attribution Dashboard: Executive KPI strip (Win Rate, Net Profit & Loss, Total Trades, Profit Factor, Yield per Lot, Directional Sentiment Long vs. Short, Funding Adjustments Total), comparative Average Holding Time and Average Return breakdowns across Profitable, Loss Making, and Combined cohorts, cumulative equity curve, Top Trades ranking, and Your Markets per-instrument attribution.
+	6. Screen 6 — Settings, Security & Notification Matrix: Configures Appearance (Obsidian Dark, Light, High Contrast), Timezone (UTC default or IANA zone), Watchlist Style, Default Tab, Notification Channel Matrix (Web Audio, UI Toast, Telegram, Webhook), Change Password / WebAuthn Passkey 2FA, Device Activity session management, and Log Out.
+
+3. API Contracts & Data Schema Specification
+
+Document ID: ATHEER-API-003 | Version: 4.0.0 (Canonical English-Only Baseline) | Status: Frozen
+
+3.1 Standardization & Precision Invariants
+
+• Canonical English-Only Schema: Every database table, column, JSON attribute, Protobuf field, enum constant, and YAML configuration key uses immutable English identifiers (UPPER_SNAKE_CASE for enums, snake_case for SQL/Protobuf/YAML, camelCase for TypeScript UI payloads). Locale or RTL flags are excluded from all schemas.
+• Exact Arithmetic Representation: All internal IPC payloads and financial ledger entries enforce 10^8-scaled int64 fixed-point integers or PostgreSQL NUMERIC(20, 8) decimals to guarantee zero floating-point rounding discrepancy.
+
+3.2 Internal Event Bus & gRPC Service Contracts
+
+
+Contract / Stream	Transport	Canonical Payload Fields & Semantics
+market.tick.v1 / market.bar.v1	Redis Streams / Aeron IPC	event_id (UUIDv7), source (CAPITAL_COM | REF_FUTURES | REF_CRYPTO | REPLAY), env (DEMO | LIVE), epic, bid_scaled, ask_scaled, mid_scaled, spread_scaled, tick_velocity_scaled, synth_cvd_scaled, ref_volume_scaled, timestamp_utc_us.
+swarm.thesis.v1	gRPC / Redis PubSub	thesis_id, skill_id, skill_version, archetype (REGIME | ALPHA_STRATEGIST | EXECUTION_TACTICIAN | RISK_OVERLAY), authority (AI_AGENT_AUTO | RULE_ENGINE_DETERMINISTIC | MANUAL_SKILL_ASSISTED | DISCRETIONARY_MANUAL), sub_account_id, epic, direction (BUY | SELL), entry_price_scaled, stop_loss_scaled, take_profit_scaled, horizon_minutes, conviction_scaled, regime_tag, rationale_summary, suppressed_alternatives.
+oms.order_intent.v1 / oms.order_result.v1	gRPC (Rust Core)	idempotency_key (UUIDv7), sub_account_id, env, epic, direction, order_type (MARKET | LIMIT | STOP), size_scaled, stop_loss_scaled, take_profit_scaled, priority (P0_RISK_EXIT | P1_ENTRY | P2_MAINTENANCE), broker_deal_ref, status (CREATED | WORKING | MODIFIED | FILLED | CANCELLED | EXPIRED | REJECTED), fill_price_scaled, slippage_points_scaled, rejection_reason.
+alerts.dispatch.v1	Redis Streams (Go Worker)	alert_id, severity (INFO | WARNING | ERROR | CRITICAL), category (FILL | TP | SL | CO_PILOT | CONNECTION | RISK_WARDEN | SKILL), sub_account_id, epic, title, message, audio_cue, channels (UI, AUDIO, TELEGRAM, WEBHOOK), actions (APPROVE, HALF_SIZE, DISMISS, FLATTEN).
+
+
+3.3 Capital.com REST & WebSocket Integration Contract
+
+• Authentication & Sub-Account Routing: POST /api/v1/session (creates CST and X-SECURITY-TOKEN headers subject to 10-minute idle TTL), GET /api/v1/session & PUT /api/v1/session (lists and switches active sub-account), GET /api/v1/accounts & GET /api/v1/accounts/preferences (fetches balances, leverage tiers, and hedging/netting flags), POST /api/v1/accounts/topUp (Demo equity reset).
+• Market Streaming & Metadata: wss://https://backend-capital.com (sharded pools of <= 40 epics), GET /api/v1/markets/{epic} (retrieves minDealSize, stepSize, marginFactor, and marketStatus), GET /api/v1/prices/{epic} (paginated historical bar backfill).
+• Order Lifecycle & History Synchronization: POST /api/v1/positions & POST /api/v1/workingorders (order placement with mandatory SL/TP), PUT /api/v1/positions/{dealId} (breakeven and trailing stop updates), DELETE /api/v1/positions/{dealId} (scale-outs and emergency flatten), GET /api/v1/history/activity & GET /api/v1/history/transactions (queried in compliant <= 24-hour watermark intervals).
+
+3.4 Relational & Time-Series Database Schema (atheer_core — PostgreSQL 16 / TimescaleDB)
+
+1. accounts & sub_accounts: Stores account_id, owner_user_id, broker_name (CAPITAL_COM), environment (DEMO | LIVE), encrypted_credentials (BYTEA AES-256-GCM ciphertext), kms_key_id, broker_account_id, currency, leverage, hedging_enabled, cash_balance, available_margin, and last_synced_at_utc.
+2. market_candles (TimescaleDB Hypertable): Partitioned by bucket_time_utc and (epic, timeframe, source_feed) across 1m, 5m, 15m, 1h, 4h, 1d; stores open_price, high_price, low_price, close_price, tick_count, synth_cvd, and optional ref_volume with automated columnar compression for 1–3+ year retention.
+3. Double-Entry General Ledger (gl_accounts, gl_journal_batches, gl_journal_entries): Enforces a strict transactional invariant (SUM(debit_amount) == SUM(credit_amount) per batch_id) across canonical Chart of Accounts codes: 1010 (Broker Cash & Free Margin), 1020 (Encumbered Initial Margin), 1030 (Unrealized Floating PnL), 3010 (Principal Capital Deposits/Withdrawals), 4010 (Realized Trading Gains), 5010 (Realized Trading Losses), 5020 (Overnight Financing & Swaps), and 5030 (FX Conversion & GSLO Fees).
+4. funds_ledger, order_audit_log, trades & trade_dossiers:
+	• funds_ledger: Tracks DEPOSIT, WITHDRAWAL, TRANSFER, DEMO_TOPUP, SWAP, DIVIDEND, and ADJUSTMENT transactions linked to gl_journal_batches and unique broker_tx_ref deduplication hashes.
+	• order_audit_log: Records every order intent and state transition (CREATED, WORKING, MODIFIED, FILLED, CANCELLED, EXPIRED, REJECTED), idempotency_key, fill_price, slippage_points, and reason_code.
+	• trades & trade_dossiers: Links completed round-trip positions (broker_deal_id) to their forensic "Black Box" dossier containing execution_authority, skill_id, skill_version, market_regime, spread_at_entry, planned_rr, max_adverse_excursion (MAE), max_favorable_excursion (MFE), entry_rationale (JSONB), supervision_log (JSONB array of mid-trade modifications), exit_reason_code, and exit_rationale (JSONB).
+5. skills, skill_versions & user_preferences: Stores declarative skill.yaml manifests, execution tier (FAST_LOOP_WASM | COGNITIVE_LOOP), lifecycle mode (BACKTEST | SHADOW | CO_PILOT | AUTO), parameter snapshots, and English-only user preferences (theme default 'obsidian-dark', timezone default 'UTC', watchlist_style, default_tab, screen_layout_json, alert_config_json).
+
+4. Risk Management & OMS Guardrails Specification
+
+Document ID: ATHEER-RSK-004 | Version: 4.0.0 (Canonical English-Only Baseline) | Status: Mandatory Enforcement
+
+4.1 The Deterministic RiskWarden Pre-Trade Firewall (Rust)
+
+Every opening OrderIntent—regardless of whether it originates from QuickCalc, a draggable chart line, a CO-PILOT approval, or an AUTO Swarm agent—must synchronously pass all 8 deterministic mathematical checks inside the Rust Execution Core (< 2 ms) prior to Capital.com API transmission:
+1. Circuit-Breaker Lockout Status: Immediately rejects new entries if lockout_active == TRUE on the target sub-account or global environment (RISK_WARDEN_DAILY_LOCKOUT_ACTIVE).
+2. Stale-Feed & Heartbeat Freshness Gate: Rejects entries if streaming quotes exceed the 2,000 ms silence threshold (now_us - last_tick_us > 2,000,000) or feed health is degraded (MARKET_FEED_UNHEALTHY_OR_STALE).
+3. Market Session & Rollover Schedule Gate: Verifies Capital.com market status is TRADEABLE (OPEN) and blocks scalping entries during low-liquidity daily rollover windows (21:55–23:05 UTC) or macro flat-book blackouts (MARKET_SESSION_CLOSED).
+4. Daily Drawdown Lockout Check: Evaluates realized_pnl_today + unrealized_pnl against -1 * (equity * daily_drawdown_lockout_pct) (Default: 2.50%); breaches trigger immediate lockout (DAILY_DRAWDOWN_LIMIT_BREACHED).
+5. Single-Trade Risk Budget Cap: Verifies projected loss at stop_loss_price does not exceed equity * max_risk_per_trade_pct (Default: 0.50%) and enforces a valid stop-loss direction and minimum broker distance (PER_TRADE_RISK_BUDGET_EXCEEDED).
+6. Absolute Spread & Spread-to-Target Micro-Cost Gate: Rejects entries if ask - bid > max_spread_price (ABSOLUTE_SPREAD_CAP_EXCEEDED) or if (ask - bid) / tp_distance > max_spread_to_tp_ratio (Default: 12% of target distance for scalping) (SPREAD_TO_TARGET_RATIO_EXCEEDED).
+7. Free Margin Headroom Verification: Confirms required_margin_acct <= free_margin using Capital.com's instrument margin_factor and live quote-to-account currency conversion (INSUFFICIENT_FREE_MARGIN).
+8. Symbol, Correlated & Gross Exposure Caps: Simulates post-trade notional exposure (current_exposure + added_notional) and blocks breaches of per-symbol caps (Default: 30% of equity), cross-asset correlation limits (e.g., stacked USD or equity-index beta exposure), and gross portfolio caps (SYMBOL_EXPOSURE_CAP_EXCEEDED, GROSS_EXPOSURE_CAP_EXCEEDED).
+(Invariant: P0_RISK_EXIT commands—stop-loss tightenings, partial scale-outs, and emergency flatten orders—bypass entry restrictions so risk reduction executes unconditionally.)
+
+4.2 QuickCalc Sizing & Broker Normalization Invariants
+
+• Risk-First Position Sizing: In AUTO sizing mode, raw lot/unit size is computed deterministically as Risk_Budget_Acct / (SL_Distance_Price * Contract_Size * Quote_To_Acct_Rate).
+• Broker Rule Normalization: Raw sizes are snapped downward (floor) to the instrument's valid step_size and clamped to min_deal_size. If clamping to min_deal_size causes implied loss at SL to exceed the user's risk budget, QuickCalc displays a CLAMPED_TO_MIN warning badge while RiskWarden enforces hard account loss ceilings.
+• Bidirectional Synchronization: Dragging Entry, SL, or TP handles on the chart updates QuickCalc outputs within a single animation frame (< 16 ms), while switching to MANUAL lot override recalculates exact currency risk, R:R multiple, spread cost, and margin utilization.
+
+4.3 Order Management System (OMS) State Machine & Three-Tier Dynamic Exits
+
+• Strict State Transitions & Idempotency: Every order intent is indexed by a deterministic UUIDv7 idempotency_key transitioning exclusively along valid directed edges (CREATED -> WORKING | FILLED | REJECTED; WORKING -> MODIFIED | FILLED | CANCELLED | EXPIRED). On network timeout, the OMS reconciles Capital.com open positions and working orders before ever retrying.
+• Three-Tier Dynamic Exit Supervision (Rust Fast Loop):
+	1. Instant Breakeven Shield: Modifies broker stop-loss to Entry + Spread + 1 tick once unrealized profit reaches +0.8R.
+	2. Momentum-Decay Trailing: Tightens stop-loss behind 15-second structural pivots whenever directional tick arrival velocity decelerates by > 40%.
+	3. Liquidity-Target Scale-Out & Alpha-Decay Timeout: Scales out 60%–75% of position size at opposing micro-liquidity pools while leaving a trailed runner, or scratches stagnant scalps at breakeven if expected expansion fails to materialize within the setup's Alpha Decay window.
+• Emergency Flatten Hierarchy: Triggered via top-bar FLATTEN ALL (Shift+F), Telegram /flatten, or automatic drawdown lockout; cancels all working orders and dispatches market close orders in P0 priority across targeted or all active sub-accounts.
+
+5. AI Skills & Prompt Engineering Playbook
+
+Document ID: ATHEER-AIP-005 | Version: 4.0.0 (Canonical English-Only Baseline) | Status: Production Standard
+
+5.1 Modular Skill Package Standard (skill.yaml)
+
+Every analytical, cognitive, execution, or risk-overlay capability in ATHEER is packaged as a versioned, hot-swappable English-only plugin consisting of a declarative skill.yaml manifest, sandboxed execution logic (Python 3.12+ for cognitive/ML tasks or WebAssembly / WASM for sub-millisecond fast-loop triggers), and Layer 2 chart rendering hooks.
+• Zero-Repainting & Anti-Lookahead Compiler Gate: Before any skill authored in ATHEER Studio or generated via the Natural-Language Skill Architect enters backtesting or shadow execution, static AST validation rejects future-bar indexing or unseeded global state mutation.
+• Zero-Downtime Hot-Swapping & Auto-Quarantine: Updating a skill spins up the new version in parallel, drains pending state, and switches routing without interrupting Capital.com WebSocket streams. Each skill tracks live PnL, Sharpe ratio, and slippage, automatically downgrading to SHADOW (Auto-Quarantine) if skill-specific drawdown or error thresholds are breached.
+
+5.2 Multi-Agent Cognitive Swarm & 4-Stage Conflict Adjudication
+
+ATHEER coordinates specialized English-prompted agents (Regime & Microstructure Analyst, Alpha & Setup Strategist, Macro & Event Horizon Agent, Execution & Slippage Tactician, and Cross-Asset Critic) through a deterministic 4-Stage Conflict Adjudication Pipeline whenever competing skills emit opposing TradeThesisEnvelope proposals:
+1. Stage 1 — Horizon & Structural Compatibility Triage: Separates sequential multi-horizon opportunities (e.g., a 10-minute short scalp into a liquidity pool followed by a 4-hour swing long from an unmitigated Order Block) from true same-horizon contradictions.
+2. Stage 2 — Regime-Gated Dynamic Weighting (MoE Routing): Multiplies each skill's raw conviction_score by its Regime Affinity Weight (W_regime) and trailing out-of-sample Regime Sharpe Multiplier (W_perf) based on the live HMM/volatility classification.
+3. Stage 3 — Cross-Asset & Microstructure Noise Critique: If weighted scores remain within 15%, the Cognitive Meta-Judge evaluates inter-market confirmation across ATHEER's 7 asset classes (e.g., verifying DXY, US10Y yields, and XAUUSD impulse for an EURUSD conflict) and penalizes theses whose stop-loss sits inside normal ATR/spread tick noise.
+4. Stage 4 — Workspace Resolution Policy & Visual Transparency: Applies the trader's configured policy—Strict Consensus (stand down flat), Dominant Conviction + Size Haircut (execute winner with proportional size reduction), or Hedged Sub-Account Isolation (where permitted by broker netting rules)—and renders suppressed rival theses as ghosted dashed blueprints on Layer 2 of the chart with full English rejection tooltips.
+
+5.3 Hybrid Model Routing & API vs. MCP Architecture
+
+• Direct Model APIs for Automated Runtime: Automated swarm workers invoke low-latency hosted APIs (high-speed Flash tiers for JSON regime/headline classification and dossier summaries; frontier reasoning models selectively for complex cross-asset conflict critique and ATHEER Studio skill generation) or local ONNX / Ollama weights for zero-token-cost privacy.
+• ATHEER MCP Server for Interactive Tooling: An internal Model Context Protocol (MCP) server exposes permission-scoped read tools (candles, ledger state, TradeDossier inspection) and guarded CO-PILOT proposal tools to external AI assistants and IDEs—never exposing raw unvetted order execution endpoints.
+
+5.4 Prompt Engineering Standards & Hallucination Guardrails
+
+• Strict English JSON Schema Enforcement: Every cognitive agent operates under English system prompts enforcing strict JSON Schema output validation (TradeThesisEnvelope, CritiqueVerdict, DossierAuditNote) with zero free-form prose outside designated English summary fields.
+• Grounded Feature Injection: Prompts receive exact pre-computed telemetry (bid, ask, spread, ATR, synth_cvd, regime_tag, sub_account_equity, open_exposure) wrapped in explicit context delimiters; models are strictly prohibited from inventing price levels or risk overrides.
+• Deterministic Timeout Fallback: Any LLM inference timeout (> 1,200 ms), HTTP 429 throttle, or schema validation failure defaults safely to NO_ACTION while the Rust Fast Loop continues supervising active positions uninterrupted.
+
+6. Deployment, Operations & Disaster Recovery Runbook
+
+Document ID: ATHEER-OPS-006 | Version: 4.0.0 (Canonical English-Only Baseline) | Status: Operational
+
+6.1 Environment Topology & Phased Delivery Lifecycle
+
+• Three-Tier Deployment Environments: local-dev (Docker Compose with deterministic historical replay), staging (paired exclusively with Capital.com DEMO endpoints), and production (supporting isolated DEMO and LIVE sub-accounts with encrypted KMS/Vault credential separation).
+• Phased Construction Sequence:
+	• Phase 1: Core PostgreSQL 16 / TimescaleDB schema, double-entry General Ledger invariants, and TradeDossier data bedrock.
+	• Phase 2: Rust RiskWarden, QuickCalc sizing math, and idempotent OMS state machine.
+	• Phase 3: Capital.com WebSocket/REST gateway (<= 40 epics/socket sharding), 4-minute session keep-alive daemon, synthetic/reference volume fusion, and gap-healed TimescaleDB + Apache Parquet warehouse.
+	• Phase 4: ATHEER Studio skill sandbox (WASM/Python), Multi-Agent Swarm, and 4-Stage Conflict Adjudicator.
+	• Phase 5: WebGL2/Canvas2D workstation UI, QuickCalc ticket, 12 Discovery/Analysis/Ledger screens, Web Audio cues, and bidirectional English Telegram bot.
+
+6.2 Continuous Operational Daemons & Observability
+
+• Session Keep-Alive & Token Rotation: Proactive /api/v1/session heartbeat every 4 minutes prevents Capital.com's 10-minute idle token expiry (CST / X-SECURITY-TOKEN), serializing session creation calls at >= 1,050 ms intervals to respect the 1 req/s ceiling.
+• Automated Historical Gap Healing: Scans market_candles on startup, after reconnects, and every 15 minutes, slicing missing windows into Capital.com-compliant REST chunks and archiving cold partitions to Apache Parquet.
+• End-of-Day General Ledger Reconciliation: Runs incremental watermark syncs across 24-hour slices of /api/v1/history/transactions and verifies ATHEER Ledger Cash Balance == Capital.com Live Account Balance at 22:00 UTC rollover, tagging any external mobile/web broker actions as EXTERNAL_BROKER_ACTION.
+• Tiered Alert Routing: Classifies operational telemetry into INFO, WARNING, ERROR, and CRITICAL / EMERGENCY, routing English alerts across Web Audio API synthesized chimes, UI banners/drawers, and bidirectional Telegram notifications with burst coalescing.
+
+6.3 Incident Response & Disaster Recovery Playbooks
+
+
+Incident Scenario	Automated Detection & Containment	Recovery & Verification Runbook
+A. Capital.com WebSocket Stall or Disconnect	Watchdog detects missing heartbeat or quote gap (> 2,000 ms), marks feed STALE / RECONNECTING, and immediately blocks new speculative entries (Fail-Closed) while broker-side SL/TP orders remain active.	1. Reconnect via exponential backoff with jitter (250 ms base).
+2. Re-subscribe active WebSocket shards (<= 40 epics/socket).
+3. Reconcile open positions/orders via REST and backfill missed candles before clearing RECONNECTING hold.
+B. Broker Rate Limit (HTTP 429) or Token Expiry	PriorityRateLimiter detects 429 or 401 token invalidation; pauses P1 entries and P2 historical syncs while preserving P0 emergency risk/exit token reserve.	1. Honor Retry-After backoff header.
+2. Serialized CapitalSessionManager re-authenticates CST + X-SECURITY-TOKEN.
+3. Resume P1/P2 queues gradually once token bucket refills.
+C. Browser Crash or Client Network Loss	Go gateway detects client WebSocket drop; server-side Rust core continues uninterrupted supervision of stops, trailing rules, and drawdown limits.	1. Automatic failover of CO-PILOT proposals and CRITICAL alerts to authenticated English Telegram Bot.
+2. Upon browser reload, UI hydrates live positions, chart overlays, and Mind Stream state from Redis/TimescaleDB.
+D. Runaway Skill or Daily Drawdown Breach	RiskWarden triggers DAILY_DRAWDOWN_LIMIT_BREACHED or skill Auto-Quarantine fires; halts AUTO skills and dispatches CRITICAL audio + Telegram alarm.	1. Execute FLATTEN ALL (Shift+F or Telegram /flatten with 2FA PIN) if manual intervention is needed.
+2. Inspect forensic TradeDossier (MAE/MFE, exit reason, regime).
+3. Downgrade faulty skill to SHADOW and manually unlock sub-account.
+E. Host / Database Outage (DR Failover)	Infrastructure health checks detect node or TimescaleDB failure (RTO < 60s, RPO = 0 committed ledger batches via continuous WAL archiving).	1. Confirm broker-side SL/TP protections are intact on Capital.com.
+2. Restore TimescaleDB from WAL archive and mount Parquet cold storage in SAFE_LOCKED mode.
+3. Run ledger checksum and REST position reconciliation before re-enabling trading.
+
+With the canonical English-Only Version 4.0.0 Master Engineering Blueprint established and all Arabic/RTL scope permanently removed, let me know how you would like to proceed next:
+• Generate interactive visual wireframes or HTML/CSS prototypes of the Obsidian Institutional workstation screens (Live Chart + QuickCalc, ATHEER Studio, Analysis, or Settings)
+• Drill deeper into mathematical formulas for QuickCalc margin/sizing, synthetic CVD tick velocity, or the 4-stage Conflict Adjudicator scoring weights
+• Begin Phase 1 implementation by generating the PostgreSQL/TimescaleDB migrations, Protobuf definitions, or Rust RiskWarden core

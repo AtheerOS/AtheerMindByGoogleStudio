@@ -57,6 +57,8 @@ function createHarness() {
   const marketFeed = new MarketFeedStore();
   const gold = buildGoldInstrument();
   store.state.instruments = [gold];
+  store.state.atieConfig.automatedEpicsByEnv.DEMO = ['GOLD'];
+  store.state.atieConfig.monitoredEpics = ['GOLD'];
 
   const demoAcc = store.state.accounts.find((a) => a.environment === 'DEMO')!;
   demoAcc.connected = true;

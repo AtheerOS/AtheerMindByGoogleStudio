@@ -409,17 +409,97 @@ function inferTickSize(bid?: number, decimalPlacesFactor?: number): number {
   return 0.01;
 }
 
+export type BrokerRequestPriority = 'P0_RISK_EXIT' | 'P1_ENTRY' | 'P2_MAINTENANCE';
+
+/**
+ * Priority token-bucket scheduler protecting Capital.com API rate ceilings.
+ * P0 (Risk exits / SL tightening / Close) always preempts P1 (Entries) and P2 (Discovery / Telemetry).
+ */
+export class PriorityRateLimiter {
+  private queues: Record<BrokerRequestPriority, Array<() => void>> = {
+    P0_RISK_EXIT: [],
+    P1_ENTRY: [],
+    P2_MAINTENANCE: [],
+  };
+  private recentTimestampsMs: number[] = [];
+  private draining = false;
+
+  constructor(
+    private readonly maxPerSecond = 8,
+    private readonly windowMs = 1000
+  ) {}
+
+  public async schedule<T>(priority: BrokerRequestPriority, task: () => Promise<T>): Promise<T> {
+    await this.acquireSlot(priority);
+    return task();
+  }
+
+  private acquireSlot(priority: BrokerRequestPriority): Promise<void> {
+    const now = Date.now();
+    this.recentTimestampsMs = this.recentTimestampsMs.filter((t) => now - t < this.windowMs);
+    if (this.recentTimestampsMs.length < this.maxPerSecond && !this.hasHigherPending(priority)) {
+      this.recentTimestampsMs.push(now);
+      return Promise.resolve();
+    }
+    return new Promise((resolve) => {
+      this.queues[priority].push(resolve);
+      this.scheduleDrain();
+    });
+  }
+
+  private hasHigherPending(priority: BrokerRequestPriority): boolean {
+    if (priority === 'P0_RISK_EXIT') return false;
+    if (priority === 'P1_ENTRY') return this.queues.P0_RISK_EXIT.length > 0;
+    return this.queues.P0_RISK_EXIT.length > 0 || this.queues.P1_ENTRY.length > 0;
+  }
+
+  private scheduleDrain(): void {
+    if (this.draining) return;
+    this.draining = true;
+    setTimeout(() => {
+      this.draining = false;
+      this.drain();
+    }, 60);
+  }
+
+  private drain(): void {
+    const now = Date.now();
+    this.recentTimestampsMs = this.recentTimestampsMs.filter((t) => now - t < this.windowMs);
+    while (this.recentTimestampsMs.length < this.maxPerSecond) {
+      const next =
+        this.queues.P0_RISK_EXIT.shift() ??
+        this.queues.P1_ENTRY.shift() ??
+        this.queues.P2_MAINTENANCE.shift();
+      if (!next) break;
+      this.recentTimestampsMs.push(Date.now());
+      next();
+    }
+    if (
+      this.queues.P0_RISK_EXIT.length > 0 ||
+      this.queues.P1_ENTRY.length > 0 ||
+      this.queues.P2_MAINTENANCE.length > 0
+    ) {
+      this.scheduleDrain();
+    }
+  }
+}
+
+const MAX_EPICS_PER_SOCKET = 40;
+const REST_KEEP_ALIVE_MS = 240_000; // 4 minutes
+
 export class CapitalComAdapter {
   private sessions: Partial<Record<BrokerEnvironment, CapitalSessionTokens>> = {};
   private preferencesCache: Partial<Record<BrokerEnvironment, BrokerAccountPreferences>> = {};
-  private wsConnections: Partial<Record<BrokerEnvironment, WebSocket>> = {};
-  private wsPingTimers: Partial<Record<BrokerEnvironment, NodeJS.Timeout>> = {};
+  private wsShards: Partial<Record<BrokerEnvironment, WebSocket[]>> = {};
+  private wsPingTimers: Partial<Record<BrokerEnvironment, NodeJS.Timeout[]>> = {};
   private wsReconnectTimers: Partial<Record<BrokerEnvironment, NodeJS.Timeout>> = {};
+  private keepAliveTimers: Partial<Record<BrokerEnvironment, NodeJS.Timeout>> = {};
   private wsManualClose: Partial<Record<BrokerEnvironment, boolean>> = {};
   private wsReconnectAttempt: Partial<Record<BrokerEnvironment, number>> = {};
   private subscribedEpics: Partial<Record<BrokerEnvironment, string[]>> = {};
   private accountLocks: Partial<Record<BrokerEnvironment, Promise<void>>> = {};
   private heldLocksAls = new AsyncLocalStorage<Set<BrokerEnvironment>>();
+  private readonly rateLimiter = new PriorityRateLimiter(8, 1000);
   private onQuoteHandlers: Partial<
     Record<
       BrokerEnvironment,
@@ -479,7 +559,28 @@ export class CapitalComAdapter {
   public clearSession(environment: BrokerEnvironment): void {
     delete this.sessions[environment];
     delete this.subscribedEpics[environment];
+    const ka = this.keepAliveTimers[environment];
+    if (ka) {
+      clearInterval(ka);
+      delete this.keepAliveTimers[environment];
+    }
     this.clearStreamOnly(environment);
+  }
+
+  private startKeepAliveLoop(environment: BrokerEnvironment): void {
+    const existing = this.keepAliveTimers[environment];
+    if (existing) clearInterval(existing);
+    const timer = setInterval(() => {
+      if (this.sessions[environment]) {
+        void this.ping(environment).then((ok) => {
+          if (!ok && this.reauthHandler) {
+            void this.reauthHandler(environment);
+          }
+        });
+      }
+    }, REST_KEEP_ALIVE_MS);
+    timer.unref?.();
+    this.keepAliveTimers[environment] = timer;
   }
 
   public async authenticate(
@@ -620,6 +721,7 @@ export class CapitalComAdapter {
       lastUsedAt: Date.now(),
       currentAccountId: body.currentAccountId ?? null,
     };
+    this.startKeepAliveLoop(environment);
 
     const accounts: BrokerSubAccount[] = (body.accounts ?? []).map((a) => ({
       accountId: a.accountId,
@@ -643,42 +745,45 @@ export class CapitalComAdapter {
     environment: BrokerEnvironment,
     path: string,
     init: RequestInit = {},
-    allowReauthRetry = true
+    allowReauthRetry = true,
+    priority: BrokerRequestPriority = 'P2_MAINTENANCE'
   ): Promise<T> {
-    let session = this.sessions[environment];
-    if (!session) {
-      if (allowReauthRetry && this.reauthHandler && (await this.reauthHandler(environment))) {
-        session = this.sessions[environment];
-      }
+    return this.rateLimiter.schedule(priority, async () => {
+      let session = this.sessions[environment];
       if (!session) {
-        throw new Error(`No active Capital.com ${environment} session`);
+        if (allowReauthRetry && this.reauthHandler && (await this.reauthHandler(environment))) {
+          session = this.sessions[environment];
+        }
+        if (!session) {
+          throw new Error(`No active Capital.com ${environment} session`);
+        }
       }
-    }
-    const baseUrl = this.getApiHost(environment);
-    const res = await fetch(`${baseUrl}${path}`, {
-      ...init,
-      signal: init.signal ?? AbortSignal.timeout(15_000),
-      headers: {
-        'Content-Type': 'application/json',
-        'X-CAP-API-KEY': session.apiKey,
-        CST: session.cst,
-        'X-SECURITY-TOKEN': session.securityToken,
-        ...(init.headers ?? {}),
-      },
+      const baseUrl = this.getApiHost(environment);
+      const res = await fetch(`${baseUrl}${path}`, {
+        ...init,
+        signal: init.signal ?? AbortSignal.timeout(15_000),
+        headers: {
+          'Content-Type': 'application/json',
+          'X-CAP-API-KEY': session.apiKey,
+          CST: session.cst,
+          'X-SECURITY-TOKEN': session.securityToken,
+          ...(init.headers ?? {}),
+        },
+      });
+      session.lastUsedAt = Date.now();
+      if (res.status === 401) {
+        delete this.sessions[environment];
+        if (allowReauthRetry && this.reauthHandler && (await this.reauthHandler(environment))) {
+          return this.request<T>(environment, path, init, false, priority);
+        }
+        throw new Error(`Capital.com ${environment} session expired (401)`);
+      }
+      if (!res.ok) {
+        const text = await res.text().catch(() => '');
+        throw new Error(`Capital.com ${environment} API error ${res.status}: ${text.slice(0, 220)}`);
+      }
+      return (await res.json()) as T;
     });
-    session.lastUsedAt = Date.now();
-    if (res.status === 401) {
-      delete this.sessions[environment];
-      if (allowReauthRetry && this.reauthHandler && (await this.reauthHandler(environment))) {
-        return this.request<T>(environment, path, init, false);
-      }
-      throw new Error(`Capital.com ${environment} session expired (401)`);
-    }
-    if (!res.ok) {
-      const text = await res.text().catch(() => '');
-      throw new Error(`Capital.com ${environment} API error ${res.status}: ${text.slice(0, 220)}`);
-    }
-    return (await res.json()) as T;
   }
 
   public async ping(environment: BrokerEnvironment): Promise<boolean> {
@@ -1325,6 +1430,9 @@ export class CapitalComAdapter {
         maxDealSize,
         sizeIncrement,
         minStopDistancePct: Math.max(0.01, minStopDistPct),
+        minStopDistanceValue: minStopVal,
+        decimalPlacesFactor:
+          typeof snap?.decimalPlacesFactor === 'number' ? snap.decimalPlacesFactor : undefined,
         leverageMax,
         marginFactorPct,
         supportsMarket: true,
@@ -1564,6 +1672,109 @@ export class CapitalComAdapter {
     return { orders, quotes };
   }
 
+  public async fetchTransactions(
+    environment: BrokerEnvironment,
+    fromIso?: string,
+    toIso?: string
+  ): Promise<
+    Array<{
+      reference: string;
+      dealId?: string;
+      instrumentName?: string;
+      transactionType: string;
+      size?: number;
+      currency: string;
+      amount: number;
+      dateUtc: string;
+      status?: string;
+      note?: string;
+    }>
+  > {
+    const params = new URLSearchParams();
+    if (fromIso) params.set('from', fromIso.slice(0, 19));
+    if (toIso) params.set('to', toIso.slice(0, 19));
+    const qs = params.toString();
+    const data = await this.request<{
+      transactions?: Array<{
+        reference?: string;
+        dealId?: string;
+        instrumentName?: string;
+        transactionType?: string;
+        size?: string | number;
+        currency?: string;
+        amount?: string | number;
+        dateUtc?: string;
+        date?: string;
+        status?: string;
+        note?: string;
+      }>;
+    }>(environment, `/history/transactions${qs ? `?${qs}` : ''}`);
+
+    return (data.transactions ?? [])
+      .filter((t) => Boolean(t.reference || t.dealId || t.dateUtc || t.date))
+      .map((t, idx) => {
+        const rawDate = t.dateUtc ?? t.date ?? new Date().toISOString();
+        const isoDate = rawDate.endsWith('Z') || rawDate.includes('+') ? rawDate : `${rawDate}Z`;
+        const amount = Number(t.amount ?? 0);
+        const sizeVal = t.size !== undefined ? Number(t.size) : undefined;
+        return {
+          reference: t.reference ?? `${t.dealId ?? 'tx'}-${rawDate}-${idx}`,
+          dealId: t.dealId,
+          instrumentName: t.instrumentName,
+          transactionType: (t.transactionType ?? 'TRADE').toUpperCase(),
+          size: Number.isFinite(sizeVal) ? sizeVal : undefined,
+          currency: (t.currency ?? 'USD').toUpperCase(),
+          amount: Number.isFinite(amount) ? amount : 0,
+          dateUtc: Number.isNaN(Date.parse(isoDate)) ? new Date().toISOString() : isoDate,
+          status: t.status,
+          note: t.note,
+        };
+      });
+  }
+
+  public async fetchActivity(
+    environment: BrokerEnvironment,
+    fromIso?: string,
+    toIso?: string
+  ): Promise<
+    Array<{
+      dealId?: string;
+      epic?: string;
+      type: string;
+      status: string;
+      dateUtc: string;
+      details?: Record<string, unknown>;
+    }>
+  > {
+    const params = new URLSearchParams({ detailed: 'true' });
+    if (fromIso) params.set('from', fromIso.slice(0, 19));
+    if (toIso) params.set('to', toIso.slice(0, 19));
+    const data = await this.request<{
+      activities?: Array<{
+        dealId?: string;
+        epic?: string;
+        type?: string;
+        status?: string;
+        dateUtc?: string;
+        date?: string;
+        details?: Record<string, unknown>;
+      }>;
+    }>(environment, `/history/activity?${params.toString()}`);
+
+    return (data.activities ?? []).map((a) => {
+      const rawDate = a.dateUtc ?? a.date ?? new Date().toISOString();
+      const isoDate = rawDate.endsWith('Z') || rawDate.includes('+') ? rawDate : `${rawDate}Z`;
+      return {
+        dealId: a.dealId,
+        epic: a.epic,
+        type: (a.type ?? 'ACTIVITY').toUpperCase(),
+        status: (a.status ?? 'UNKNOWN').toUpperCase(),
+        dateUtc: Number.isNaN(Date.parse(isoDate)) ? new Date().toISOString() : isoDate,
+        details: a.details,
+      };
+    });
+  }
+
   private sanitizeNumeric(value: number): number {
     return Number(value.toFixed(6));
   }
@@ -1597,7 +1808,8 @@ export class CapitalComAdapter {
             method: 'POST',
             body: JSON.stringify(payload),
           },
-          false
+          false,
+          'P1_ENTRY'
         );
       }
 
@@ -1624,7 +1836,8 @@ export class CapitalComAdapter {
           method: 'POST',
           body: JSON.stringify(payload),
         },
-        false
+        false,
+        'P1_ENTRY'
       );
     });
   }
@@ -1680,7 +1893,9 @@ export class CapitalComAdapter {
       this.request<{ dealReference?: string }>(
         environment,
         `/positions/${encodeURIComponent(dealId)}`,
-        { method: 'DELETE' }
+        { method: 'DELETE' },
+        true,
+        'P0_RISK_EXIT'
       )
     );
   }
@@ -1706,7 +1921,9 @@ export class CapitalComAdapter {
         {
           method: 'PUT',
           body: JSON.stringify(body),
-        }
+        },
+        true,
+        'P0_RISK_EXIT'
       )
     );
   }
@@ -1720,7 +1937,9 @@ export class CapitalComAdapter {
       this.request<{ dealReference?: string }>(
         environment,
         `/workingorders/${encodeURIComponent(dealId)}`,
-        { method: 'DELETE' }
+        { method: 'DELETE' },
+        true,
+        'P0_RISK_EXIT'
       )
     );
   }
@@ -1741,130 +1960,134 @@ export class CapitalComAdapter {
     if (!session || epics.length === 0) return;
     this.clearStreamOnly(environment);
 
-    // Capital.com enforces a hard max of 40 epics per WebSocket subscription set
-    const cappedEpics = Array.from(new Set(epics)).slice(0, 40);
-    this.subscribedEpics[environment] = cappedEpics;
+    const uniqueEpics = Array.from(new Set(epics)).slice(0, 120);
+    this.subscribedEpics[environment] = uniqueEpics;
     this.onQuoteHandlers[environment] = onQuote;
     this.wsManualClose[environment] = false;
 
-    const ws = new WebSocket(CAPITAL_WS_URL);
-    this.wsConnections[environment] = ws;
+    const shards: string[][] = [];
+    for (let i = 0; i < uniqueEpics.length; i += MAX_EPICS_PER_SOCKET) {
+      shards.push(uniqueEpics.slice(i, i + MAX_EPICS_PER_SOCKET));
+    }
 
-    ws.on('open', () => {
-      const liveSession = this.sessions[environment];
-      if (!liveSession) {
-        ws.close();
-        return;
-      }
-      ws.send(
-        JSON.stringify({
-          destination: 'marketData.subscribe',
-          correlationId: `sub-${Date.now()}`,
-          cst: liveSession.cst,
-          securityToken: liveSession.securityToken,
-          payload: { epics: cappedEpics },
-        })
-      );
-      this.streamEventHandler?.(
-        environment,
-        'CONNECTED',
-        `Capital.com ${environment} WebSocket subscribed to ${cappedEpics.length} real-time epics`
-      );
+    const activeShards: WebSocket[] = [];
+    const activePingTimers: NodeJS.Timeout[] = [];
+    this.wsShards[environment] = activeShards;
+    this.wsPingTimers[environment] = activePingTimers;
 
-      this.wsPingTimers[environment] = setInterval(() => {
-        const s = this.sessions[environment];
-        if (ws.readyState === WebSocket.OPEN && s) {
-          ws.send(
-            JSON.stringify({
-              destination: 'ping',
-              correlationId: `ping-${Date.now()}`,
-              cst: s.cst,
-              securityToken: s.securityToken,
-            })
-          );
+    shards.forEach((shardEpics, shardIndex) => {
+      const ws = new WebSocket(CAPITAL_WS_URL);
+      activeShards.push(ws);
+
+      ws.on('open', () => {
+        const liveSession = this.sessions[environment];
+        if (!liveSession) {
+          ws.close();
+          return;
         }
-      }, 50_000);
-    });
+        ws.send(
+          JSON.stringify({
+            destination: 'marketData.subscribe',
+            correlationId: `sub-${shardIndex}-${Date.now()}`,
+            cst: liveSession.cst,
+            securityToken: liveSession.securityToken,
+            payload: { epics: shardEpics },
+          })
+        );
+        this.streamEventHandler?.(
+          environment,
+          'CONNECTED',
+          `Capital.com ${environment} WebSocket shard #${shardIndex + 1}/${shards.length} subscribed to ${shardEpics.length} real-time epics`
+        );
 
-    ws.on('message', (raw) => {
-      try {
-        const msg = JSON.parse(raw.toString()) as {
-          destination?: string;
-          payload?: {
-            epic?: string;
-            bid?: number;
-            ofr?: number;
-            bidQty?: number;
-            ofrQty?: number;
-            timestamp?: number;
-          };
-        };
-        if (msg.destination === 'quote' && msg.payload?.epic) {
-          this.wsReconnectAttempt[environment] = 0;
-          const bid = msg.payload.bid;
-          const ask = msg.payload.ofr;
-          if (typeof bid === 'number' && typeof ask === 'number') {
-            onQuote({
-              brokerEpic: msg.payload.epic,
-              bid,
-              ask,
-              bidQty: typeof msg.payload.bidQty === 'number' ? msg.payload.bidQty : null,
-              askQty: typeof msg.payload.ofrQty === 'number' ? msg.payload.ofrQty : null,
-              timestamp: msg.payload.timestamp
-                ? new Date(msg.payload.timestamp).toISOString()
-                : new Date().toISOString(),
-            });
+        const pingTimer = setInterval(() => {
+          const s = this.sessions[environment];
+          if (ws.readyState === WebSocket.OPEN && s) {
+            ws.send(
+              JSON.stringify({
+                destination: 'ping',
+                correlationId: `ping-${shardIndex}-${Date.now()}`,
+                cst: s.cst,
+                securityToken: s.securityToken,
+              })
+            );
           }
-        } else if (msg.destination && msg.destination !== 'ping') {
-          this.wsReconnectAttempt[environment] = 0;
-        }
-      } catch {
-        // Ignore malformed frame
-      }
-    });
+        }, 50_000);
+        pingTimer.unref?.();
+        activePingTimers.push(pingTimer);
+      });
 
-    ws.on('close', (code) => {
-      const pingTimer = this.wsPingTimers[environment];
-      if (pingTimer) {
-        clearInterval(pingTimer);
-        delete this.wsPingTimers[environment];
-      }
-      if (this.wsConnections[environment] === ws) {
-        delete this.wsConnections[environment];
-      }
-      if (this.wsManualClose[environment]) return;
-
-      const attempt = (this.wsReconnectAttempt[environment] ?? 0) + 1;
-      this.wsReconnectAttempt[environment] = attempt;
-      const delayMs = Math.min(30_000, 3_000 * Math.pow(2, Math.min(attempt - 1, 3)));
-      this.streamEventHandler?.(
-        environment,
-        'WARNING',
-        `Capital.com ${environment} WebSocket closed (${code}); scheduling reconnect in ${Math.round(delayMs / 1000)}s`
-      );
-      if (this.wsReconnectTimers[environment]) {
-        clearTimeout(this.wsReconnectTimers[environment]);
-      }
-      this.wsReconnectTimers[environment] = setTimeout(async () => {
-        delete this.wsReconnectTimers[environment];
-        if (!this.hasActiveSession(environment) && this.reauthHandler) {
-          await this.reauthHandler(environment);
+      ws.on('message', (raw) => {
+        try {
+          const msg = JSON.parse(raw.toString()) as {
+            destination?: string;
+            payload?: {
+              epic?: string;
+              bid?: number;
+              ofr?: number;
+              bidQty?: number;
+              ofrQty?: number;
+              timestamp?: number;
+            };
+          };
+          if (msg.destination === 'quote' && msg.payload?.epic) {
+            this.wsReconnectAttempt[environment] = 0;
+            const bid = msg.payload.bid;
+            const ask = msg.payload.ofr;
+            if (typeof bid === 'number' && typeof ask === 'number') {
+              onQuote({
+                brokerEpic: msg.payload.epic,
+                bid,
+                ask,
+                bidQty: typeof msg.payload.bidQty === 'number' ? msg.payload.bidQty : null,
+                askQty: typeof msg.payload.ofrQty === 'number' ? msg.payload.ofrQty : null,
+                timestamp: msg.payload.timestamp
+                  ? new Date(msg.payload.timestamp).toISOString()
+                  : new Date().toISOString(),
+              });
+            }
+          } else if (msg.destination && msg.destination !== 'ping') {
+            this.wsReconnectAttempt[environment] = 0;
+          }
+        } catch {
+          // Ignore malformed frame
         }
-        const handler = this.onQuoteHandlers[environment];
-        const savedEpics = this.subscribedEpics[environment];
-        if (this.sessions[environment] && handler && savedEpics && savedEpics.length > 0) {
-          this.connectStreaming(environment, savedEpics, handler);
-        }
-      }, delayMs);
-    });
+      });
 
-    ws.on('error', () => {
-      // Handled gracefully; close handler schedules reconnect and REST polling covers gap
+      ws.on('close', (code) => {
+        if (this.wsManualClose[environment]) return;
+        if (this.wsReconnectTimers[environment]) return;
+
+        const attempt = (this.wsReconnectAttempt[environment] ?? 0) + 1;
+        this.wsReconnectAttempt[environment] = attempt;
+        const delayMs = Math.min(30_000, 3_000 * Math.pow(2, Math.min(attempt - 1, 3)));
+        this.streamEventHandler?.(
+          environment,
+          'WARNING',
+          `Capital.com ${environment} WebSocket shard #${shardIndex + 1} closed (${code}); scheduling reconnect in ${Math.round(delayMs / 1000)}s`
+        );
+        this.wsReconnectTimers[environment] = setTimeout(async () => {
+          delete this.wsReconnectTimers[environment];
+          if (!this.hasActiveSession(environment) && this.reauthHandler) {
+            await this.reauthHandler(environment);
+          }
+          const handler = this.onQuoteHandlers[environment];
+          const savedEpics = this.subscribedEpics[environment];
+          if (this.sessions[environment] && handler && savedEpics && savedEpics.length > 0) {
+            this.connectStreaming(environment, savedEpics, handler);
+          }
+        }, delayMs);
+      });
+
+      ws.on('error', () => {
+        // Handled gracefully; close handler schedules reconnect and REST polling covers gap
+      });
     });
   }
 
   public isStreamConnected(environment: BrokerEnvironment): boolean {
-    return this.wsConnections[environment]?.readyState === WebSocket.OPEN;
+    const shards = this.wsShards[environment] ?? [];
+    return shards.some((ws) => ws.readyState === WebSocket.OPEN);
   }
 
   private clearStreamOnly(environment: BrokerEnvironment): void {
@@ -1874,19 +2097,19 @@ export class CapitalComAdapter {
       clearTimeout(reconnectTimer);
       delete this.wsReconnectTimers[environment];
     }
-    const timer = this.wsPingTimers[environment];
-    if (timer) {
+    const timers = this.wsPingTimers[environment] ?? [];
+    for (const timer of timers) {
       clearInterval(timer);
-      delete this.wsPingTimers[environment];
     }
-    const ws = this.wsConnections[environment];
-    if (ws) {
+    delete this.wsPingTimers[environment];
+    const shards = this.wsShards[environment] ?? [];
+    for (const ws of shards) {
       try {
         ws.close();
       } catch {
         // Ignore
       }
-      delete this.wsConnections[environment];
     }
+    delete this.wsShards[environment];
   }
 }

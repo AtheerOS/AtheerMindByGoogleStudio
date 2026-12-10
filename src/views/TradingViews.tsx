@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { AlertTriangle, CheckCircle2, RefreshCw, Search, ShieldCheck } from 'lucide-react';
+import { AlertTriangle, CheckCircle2, Coins, RefreshCw, Search, ShieldCheck } from 'lucide-react';
+import { TradeDossierModal } from '../components/TradeDossierModal.tsx';
 import { InfoTip, Tooltip } from '../components/Tooltip.tsx';
 import { useTrading } from '../context/TradingContext.tsx';
 import { api } from '../services/apiClient.ts';
@@ -7,6 +8,7 @@ import type {
   OrderDirection,
   OrderType,
   RiskPreflightResult,
+  TradeDossier,
 } from '../types/trading.ts';
 import { computeOrderPreview, floorToDealStep, stepDecimals } from '../utils/sizing.ts';
 
@@ -833,6 +835,46 @@ export function OrderEntryView() {
                 </div>
               </div>
 
+              {preflight.sizingDiagnostics && (
+                <div className="p-3 rounded bg-[var(--bg-surface-elevated)] border border-[var(--border-subtle)] space-y-2 text-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-semibold">Small-Account Policy Sizing Diagnostics</span>
+                    <span
+                      className={`font-mono text-[11px] font-semibold ${
+                        preflight.sizingDiagnostics.smallAccountFeasible
+                          ? 'text-[var(--positive)]'
+                          : 'text-[var(--warning)]'
+                      }`}
+                    >
+                      {preflight.sizingDiagnostics.smallAccountFeasible
+                        ? 'FEASIBLE AT MIN DEAL'
+                        : 'BELOW MIN DEAL POLICY FLOOR'}
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-[var(--text-secondary)] leading-relaxed">
+                    {preflight.sizingDiagnostics.diagnosticMessage}
+                  </p>
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px] font-mono tabular-nums">
+                    <div>
+                      <span className="text-[var(--text-muted)] block">Binding Ceiling</span>
+                      <span className="font-semibold">{preflight.sizingDiagnostics.bindingConstraint}</span>
+                    </div>
+                    <div>
+                      <span className="text-[var(--text-muted)] block">Min Deal Margin</span>
+                      <span className="font-semibold">${preflight.sizingDiagnostics.minDealMargin.toFixed(2)}</span>
+                    </div>
+                    <div>
+                      <span className="text-[var(--text-muted)] block">Min Deal Risk</span>
+                      <span className="font-semibold">${preflight.sizingDiagnostics.minDealRiskCash.toFixed(2)}</span>
+                    </div>
+                    <div>
+                      <span className="text-[var(--text-muted)] block">Policy Min Equity</span>
+                      <span className="font-semibold">${preflight.sizingDiagnostics.minimumEquityForMinDealPolicy.toFixed(2)}</span>
+                    </div>
+                  </div>
+                </div>
+              )}
+
               {preflight.recommendedSize !== Number(size) && preflight.recommendedSize > 0 && (
                 <div className="flex items-center justify-between gap-2 px-3 py-2 rounded bg-[var(--bg-input)] border border-[var(--border-subtle)] text-xs">
                   <span>
@@ -1244,9 +1286,32 @@ export function PositionsView() {
                   const activeDec = (snapshot.activeTradeDecisions ?? []).find(
                     (d) => d.positionId === p.positionId
                   );
+                  const reconStatus = p.reconciliationStatus ?? 'CONFIRMED';
+                  const isReconLocked =
+                    reconStatus === 'RECONCILIATION_REQUIRED' ||
+                    reconStatus === 'CLOSE_PENDING' ||
+                    reconStatus === 'PARTIAL_CLOSE_PENDING';
+                  const actionColorClass = !activeDec
+                    ? 'text-[var(--text-secondary)]'
+                    : activeDec.action === 'EMERGENCY_EXIT' || activeDec.action === 'STRUCTURAL_EXIT'
+                    ? 'text-[var(--negative)]'
+                    : activeDec.action === 'OPPORTUNITY_ROTATION' ||
+                      activeDec.action === 'EARLY_EXIT' ||
+                      activeDec.action === 'PARTIAL_CLOSE'
+                    ? 'text-[var(--accent-gold)]'
+                    : activeDec.action === 'TRAIL_STOP' || activeDec.action === 'PROTECT_PROFIT'
+                    ? 'text-[var(--accent-teal)]'
+                    : 'text-[var(--text-secondary)]';
                   return (
                     <tr key={p.positionId} className="border-b border-[var(--border-subtle)]/50">
-                      <td className="py-2.5 px-3 font-mono text-[11px]">{p.dealId}</td>
+                      <td className="py-2.5 px-3 font-mono text-[11px]">
+                        <div>{p.dealId}</div>
+                        {isReconLocked && (
+                          <div className="text-[10px] font-semibold text-[var(--accent-gold)]">
+                            {reconStatus}
+                          </div>
+                        )}
+                      </td>
                       <td className="py-2.5 px-3 font-mono text-[11px] text-[var(--text-secondary)]">
                         {acctLabel}
                       </td>
@@ -1298,25 +1363,18 @@ export function PositionsView() {
                       <td className="py-2.5 px-3 font-mono text-[11px] tabular-nums">
                         {activeDec ? (
                           <div>
-                            <div
-                              className={`font-bold ${
-                                activeDec.action === 'TAKE_PROFIT_NOW' || activeDec.action === 'PARTIAL_CLOSE'
-                                  ? 'text-[var(--accent-gold)]'
-                                  : activeDec.action === 'TRAIL_STOP'
-                                  ? 'text-[var(--accent-teal)]'
-                                  : activeDec.action === 'EXIT_FLAT'
-                                  ? 'text-[var(--negative)]'
-                                  : 'text-[var(--text-secondary)]'
-                              }`}
-                            >
+                            <div className={`font-bold ${actionColorClass}`}>
                               {activeDec.action} · Hold EV {activeDec.expectedValueHoldR >= 0 ? '+' : ''}{activeDec.expectedValueHoldR}R
                             </div>
                             <div className="text-[10px] text-[var(--text-muted)]">
-                              P(TP) {Math.round(activeDec.probTargetHit * 100)}% · {activeDec.microstructureVerdict}
+                              Heuristic P(TP) {Math.round(activeDec.probTargetHit * 100)}% · {activeDec.microstructureVerdict}
+                              {typeof activeDec.mfeR === 'number' ? ` · MFE +${activeDec.mfeR}R` : ''}
                             </div>
                           </div>
                         ) : (
-                          <span className="text-[var(--text-muted)]">Pending EV scan</span>
+                          <span className="text-[var(--text-muted)]">
+                            {typeof p.mfeR === 'number' ? `MFE +${p.mfeR}R / MAE -${p.maeR ?? 0}R` : 'Pending EV scan'}
+                          </span>
                         )}
                       </td>
                       <td
@@ -1324,7 +1382,12 @@ export function PositionsView() {
                           p.unrealizedPnl >= 0 ? 'text-[var(--positive)]' : 'text-[var(--negative)]'
                         }`}
                       >
-                        {p.unrealizedPnl >= 0 ? '+' : ''}${p.unrealizedPnl.toFixed(2)}
+                        <div>{p.unrealizedPnl >= 0 ? '+' : ''}${p.unrealizedPnl.toFixed(2)}</div>
+                        {typeof p.realizedPartialPnl === 'number' && p.realizedPartialPnl !== 0 && (
+                          <div className="text-[10px] text-[var(--text-muted)] font-normal">
+                            Partial {p.realizedPartialPnl >= 0 ? '+' : ''}${p.realizedPartialPnl.toFixed(2)}
+                          </div>
+                        )}
                       </td>
                       <td className="py-2.5 px-3 text-right space-x-1 whitespace-nowrap">
                         {isEdit ? (
@@ -1351,31 +1414,34 @@ export function PositionsView() {
                         ) : (
                           <button
                             type="button"
+                            disabled={isReconLocked}
                             onClick={() => {
                               setEditingId(p.positionId);
                               setEditSl(p.stopLoss ? String(p.stopLoss) : '');
                               setEditTp(p.takeProfit ? String(p.takeProfit) : '');
                             }}
-                            className="px-2 py-1 rounded border border-[var(--border-subtle)] whitespace-nowrap"
+                            className="px-2 py-1 rounded border border-[var(--border-subtle)] disabled:opacity-40 whitespace-nowrap"
                           >
                             Amend
                           </button>
                         )}
                         <button
                           type="button"
+                          disabled={isReconLocked}
                           onClick={() =>
                             runAction(
                               () => api.partialClosePosition(p.positionId, { closeFraction: 0.5 }),
                               `Partially closed 50% of ${p.brokerEpic}`
                             )
                           }
-                          className="px-2 py-1 rounded border border-[var(--accent-gold)]/50 text-[var(--accent-gold)] hover:bg-[var(--accent-gold)]/10 whitespace-nowrap"
+                          className="px-2 py-1 rounded border border-[var(--accent-gold)]/50 text-[var(--accent-gold)] hover:bg-[var(--accent-gold)]/10 disabled:opacity-40 whitespace-nowrap"
                         >
                           Partial 50%
                         </button>
                         {activeDec && activeDec.action !== 'HOLD' && !activeDec.executed && (
                           <button
                             type="button"
+                            disabled={isReconLocked}
                             onClick={() =>
                               runAction(
                                 () =>
@@ -1386,15 +1452,20 @@ export function PositionsView() {
                                 `Applied ${activeDec.action} to ${p.brokerEpic}`
                               )
                             }
-                            className="px-2 py-1 rounded bg-[var(--accent-teal)] text-[var(--accent-gold-fg)] font-semibold whitespace-nowrap"
+                            className="px-2 py-1 rounded bg-[var(--accent-teal)] text-[var(--accent-gold-fg)] font-semibold disabled:opacity-40 whitespace-nowrap"
                           >
-                            {activeDec.action === 'TRAIL_STOP' ? 'Trail SL' : activeDec.action}
+                            {activeDec.action === 'TRAIL_STOP'
+                              ? 'Trail SL'
+                              : activeDec.action === 'PROTECT_PROFIT'
+                              ? 'Protect SL'
+                              : activeDec.action}
                           </button>
                         )}
                         <button
                           type="button"
+                          disabled={isReconLocked}
                           onClick={() => runAction(() => api.closePosition(p.positionId), `Closed ${p.brokerEpic}`)}
-                          className="px-2 py-1 rounded border border-[var(--negative)]/50 text-[var(--negative)] hover:bg-[var(--negative)]/10 whitespace-nowrap"
+                          className="px-2 py-1 rounded border border-[var(--negative)]/50 text-[var(--negative)] hover:bg-[var(--negative)]/10 disabled:opacity-40 whitespace-nowrap"
                         >
                           Close
                         </button>
@@ -1584,25 +1655,60 @@ export function PositionsView() {
 
 export function PortfolioView() {
   const { snapshot, setScreen, runAction } = useTrading();
+  const [cashflowType, setCashflowType] = useState<'DEPOSIT' | 'WITHDRAWAL'>('DEPOSIT');
+  const [cashflowAmount, setCashflowAmount] = useState<string>('5000');
+  const [cashflowNote, setCashflowNote] = useState<string>('');
+  const [topUpUsd, setTopUpUsd] = useState<string>('10000');
+  const [selectedDossier, setSelectedDossier] = useState<TradeDossier | null>(null);
+  const [expandedBatchId, setExpandedBatchId] = useState<string | null>(null);
+
   if (!snapshot) return null;
 
   const env = snapshot.activeEnvironment;
   const activeAcc = snapshot.accounts.find((a) => a.environment === env);
   const subAccounts = activeAcc?.subAccounts ?? [];
   const alloc = snapshot.capitalAllocation;
+  const perf = snapshot.performanceSummaries?.[env];
+  const envLedger = (snapshot.ledgerTransactions ?? []).filter((t) => t.environment === env);
+  const trialBalance = snapshot.trialBalance ?? [];
+  const glBatches = (snapshot.glBatches ?? []).filter((b) => b.environment === env);
+  const envDossiers = (snapshot.tradeDossiers ?? []).filter((d) => d.environment === env);
   const totalSubEquity =
     subAccounts.length > 0
       ? subAccounts.reduce((sum, sa) => sum + (sa.equity ?? sa.balance + sa.profitLoss), 0)
       : activeAcc?.equity ?? 0;
 
+  // Skill Attribution computed from recorded TradeDossiers
+  const skillAttribution = Array.from(
+    envDossiers.reduce((map, d) => {
+      const cur = map.get(d.skillId) ?? {
+        skillId: d.skillId,
+        trades: 0,
+        closed: 0,
+        wins: 0,
+        pips: 0,
+        usd: 0,
+      };
+      cur.trades += 1;
+      if (d.status === 'CLOSED') {
+        cur.closed += 1;
+        if (d.realizedPnlScaled > 0) cur.wins += 1;
+      }
+      cur.pips += d.realizedPips;
+      cur.usd += d.realizedPnlScaled / 1e8;
+      map.set(d.skillId, cur);
+      return map;
+    }, new Map<string, { skillId: string; trades: number; closed: number; wins: number; pips: number; usd: number }>())
+  ).map(([, v]) => v);
+
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h1 className="font-display text-xl font-bold">Portfolio & Capital Overview</h1>
+          <h1 className="font-display text-xl font-bold">Portfolio &amp; Capital Overview</h1>
           <p className="text-xs text-[var(--text-secondary)]">
             Broker-confirmed equity across active and all linked Capital.com sub-accounts ({env} combined:{' '}
-            <span className="font-mono font-semibold text-[var(--text-primary)]">
+            <span className="font-mono font-semibold tabular-nums text-[var(--text-primary)]">
               ${totalSubEquity.toLocaleString('en-US', { minimumFractionDigits: 2 })}
             </span>
             ).
@@ -1631,6 +1737,19 @@ export function PortfolioView() {
             type="button"
             onClick={() =>
               runAction(
+                () => api.syncLedger(),
+                `Synced ${env} capital performance ledger`
+              )
+            }
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:border-[var(--accent-teal)]"
+          >
+            <RefreshCw className="w-3.5 h-3.5" />
+            Sync Ledger
+          </button>
+          <button
+            type="button"
+            onClick={() =>
+              runAction(
                 () => api.reconcileBrokerNow(),
                 'Synchronized primary and all linked Capital.com sub-accounts'
               )
@@ -1647,13 +1766,47 @@ export function PortfolioView() {
           >
             Configure Allocation
           </button>
+          {(env === 'PAPER' || env === 'DEMO') && (
+            <div className="inline-flex items-center gap-1.5 bg-[var(--bg-surface)] border border-[var(--border-subtle)] rounded-md p-1">
+              <input
+                type="number"
+                min="100"
+                step="1000"
+                value={topUpUsd}
+                onChange={(e) => setTopUpUsd(e.target.value)}
+                aria-label="Demo Top-Up Amount USD"
+                className="w-24 px-2 py-1 text-xs font-mono tabular-nums rounded bg-[var(--bg-input)] border border-[var(--border-subtle)]"
+              />
+              <button
+                type="button"
+                onClick={() => {
+                  const amt = Number(topUpUsd);
+                  if (!Number.isFinite(amt) || amt <= 0) return;
+                  void runAction(
+                    () =>
+                      api.demoTopUp({
+                        environment: env,
+                        amountUsd: amt,
+                        accountId: activeAcc?.accountId,
+                        note: `${env} ledger capital top-up`,
+                      }),
+                    `Posted $${amt.toLocaleString()} ${env} Top-Up to Double-Entry GL`
+                  );
+                }}
+                className="inline-flex items-center gap-1 px-3 py-1 text-xs font-semibold rounded bg-[var(--accent-teal)] text-[#04140E] whitespace-nowrap"
+              >
+                <Coins className="w-3.5 h-3.5" />
+                Top-Up {env}
+              </button>
+            </div>
+          )}
           {(env === 'PAPER' || snapshot.accounts.some((a) => a.environment === 'PAPER')) && (
             <button
               type="button"
               onClick={() =>
                 runAction(() => api.resetPaperAccount(100000), 'Reset PAPER balance to $100,000.00')
               }
-              className="px-3.5 py-1.5 text-xs font-semibold rounded-md border border-[var(--paper-cyan)]/50 text-[var(--paper-cyan)] hover:bg-[var(--paper-cyan)]/10"
+              className="px-3.5 py-1.5 text-xs font-semibold rounded-md border border-[var(--paper-cyan)]/50 text-[var(--paper-cyan)] hover:bg-[var(--paper-cyan)]/10 whitespace-nowrap"
             >
               Reset $100k Paper
             </button>
@@ -1692,10 +1845,137 @@ export function PortfolioView() {
         </div>
       </div>
 
+      {/* Performance Ledger Analytics (Separates External Cashflows from True Trading Return) */}
+      {perf && (
+        <div className="bg-[var(--bg-surface)] border border-[var(--border-subtle)] rounded-lg p-4 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[var(--border-subtle)]">
+            <div>
+              <h2 className="font-display text-sm font-semibold">
+                Performance Ledger &amp; Return Attribution ({env})
+              </h2>
+              <p className="text-[11px] text-[var(--text-muted)]">{perf.dataCoverageNote}</p>
+            </div>
+            <span className="font-mono text-[11px] text-[var(--text-secondary)]">
+              Reporting TZ: {perf.timezone} · Today: {perf.todayDateKey}
+            </span>
+          </div>
+
+          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3 text-xs font-mono tabular-nums">
+            <div className="p-2.5 rounded bg-[var(--bg-input)] border border-[var(--border-subtle)]">
+              <div className="text-[10px] text-[var(--text-muted)]">Realized Today</div>
+              <div
+                className={`text-sm font-bold mt-0.5 ${
+                  perf.realizedPnlToday >= 0 ? 'text-[var(--positive)]' : 'text-[var(--negative)]'
+                }`}
+              >
+                {perf.realizedPnlToday >= 0 ? '+' : ''}${perf.realizedPnlToday.toFixed(2)}
+              </div>
+            </div>
+            <div className="p-2.5 rounded bg-[var(--bg-input)] border border-[var(--border-subtle)]">
+              <div className="text-[10px] text-[var(--text-muted)]">Net Trading P&amp;L</div>
+              <div
+                className={`text-sm font-bold mt-0.5 ${
+                  perf.realizedTradingPnlTotal >= 0 ? 'text-[var(--positive)]' : 'text-[var(--negative)]'
+                }`}
+              >
+                {perf.realizedTradingPnlTotal >= 0 ? '+' : ''}${perf.realizedTradingPnlTotal.toFixed(2)}
+              </div>
+            </div>
+            <div className="p-2.5 rounded bg-[var(--bg-input)] border border-[var(--border-subtle)]">
+              <div className="text-[10px] text-[var(--text-muted)]">Time-Weighted (TWR)</div>
+              <div
+                className={`text-sm font-bold mt-0.5 ${
+                  perf.twrReturnPct >= 0 ? 'text-[var(--positive)]' : 'text-[var(--negative)]'
+                }`}
+              >
+                {perf.twrReturnPct >= 0 ? '+' : ''}{perf.twrReturnPct.toFixed(2)}%
+              </div>
+            </div>
+            <div className="p-2.5 rounded bg-[var(--bg-input)] border border-[var(--border-subtle)]">
+              <div className="text-[10px] text-[var(--text-muted)]">Modified Dietz</div>
+              <div
+                className={`text-sm font-bold mt-0.5 ${
+                  perf.modifiedDietzReturnPct >= 0 ? 'text-[var(--positive)]' : 'text-[var(--negative)]'
+                }`}
+              >
+                {perf.modifiedDietzReturnPct >= 0 ? '+' : ''}{perf.modifiedDietzReturnPct.toFixed(2)}%
+              </div>
+            </div>
+            <div className="p-2.5 rounded bg-[var(--bg-input)] border border-[var(--border-subtle)]">
+              <div className="text-[10px] text-[var(--text-muted)]">Comm / Financing</div>
+              <div className="text-sm font-semibold mt-0.5">
+                -${perf.totalCommissions.toFixed(2)} / {perf.totalFinancing >= 0 ? '+' : ''}${perf.totalFinancing.toFixed(2)}
+              </div>
+            </div>
+            <div className="p-2.5 rounded bg-[var(--bg-input)] border border-[var(--border-subtle)]">
+              <div className="text-[10px] text-[var(--text-muted)]">Deposits / Withdrawals</div>
+              <div className="text-sm font-semibold mt-0.5">
+                +${perf.depositsTotal.toFixed(0)} / -${perf.withdrawalsTotal.toFixed(0)}
+              </div>
+            </div>
+          </div>
+
+          {env === 'PAPER' && (
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                const amt = Number(cashflowAmount);
+                if (!Number.isFinite(amt) || amt <= 0) return;
+                void runAction(
+                  () => api.applyPaperCashflow({ type: cashflowType, amount: amt, note: cashflowNote || undefined }),
+                  `${cashflowType === 'DEPOSIT' ? 'Deposited' : 'Withdrew'} $${amt.toFixed(2)} on PAPER`
+                );
+                setCashflowNote('');
+              }}
+              className="flex flex-wrap items-end gap-2 pt-2 border-t border-[var(--border-subtle)] text-xs"
+            >
+              <div>
+                <label className="block text-[10px] text-[var(--text-muted)] mb-1">Paper Cashflow</label>
+                <select
+                  value={cashflowType}
+                  onChange={(e) => setCashflowType(e.target.value as 'DEPOSIT' | 'WITHDRAWAL')}
+                  className="px-2.5 py-1.5 rounded bg-[var(--bg-input)] border border-[var(--border-subtle)] font-mono"
+                >
+                  <option value="DEPOSIT">DEPOSIT</option>
+                  <option value="WITHDRAWAL">WITHDRAWAL</option>
+                </select>
+              </div>
+              <div>
+                <label className="block text-[10px] text-[var(--text-muted)] mb-1">Amount (USD)</label>
+                <input
+                  type="number"
+                  step="0.01"
+                  min="1"
+                  value={cashflowAmount}
+                  onChange={(e) => setCashflowAmount(e.target.value)}
+                  className="w-32 px-2.5 py-1.5 rounded bg-[var(--bg-input)] border border-[var(--border-subtle)] font-mono tabular-nums"
+                />
+              </div>
+              <div className="flex-1 min-w-[160px]">
+                <label className="block text-[10px] text-[var(--text-muted)] mb-1">Memo (Optional)</label>
+                <input
+                  type="text"
+                  value={cashflowNote}
+                  onChange={(e) => setCashflowNote(e.target.value)}
+                  placeholder="External funding note"
+                  className="w-full px-2.5 py-1.5 rounded bg-[var(--bg-input)] border border-[var(--border-subtle)]"
+                />
+              </div>
+              <button
+                type="submit"
+                className="px-3.5 py-1.5 rounded bg-[var(--accent-teal)] text-[var(--accent-gold-fg)] font-semibold whitespace-nowrap"
+              >
+                Post Cashflow
+              </button>
+            </form>
+          )}
+        </div>
+      )}
+
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
         <div className="lg:col-span-7 bg-[var(--bg-surface)] border border-[var(--border-subtle)] rounded-lg p-4 overflow-x-auto">
           <h2 className="font-display text-sm font-semibold pb-3 border-b border-[var(--border-subtle)]">
-            Synchronized Primary & Linked Sub-Accounts (Capital.com)
+            Synchronized Primary &amp; Linked Sub-Accounts (Capital.com)
           </h2>
           <table className="w-full text-xs mt-2">
             <thead>
@@ -1846,6 +2126,338 @@ export function PortfolioView() {
           ))}
         </div>
       </div>
+
+      {/* Double-Entry General Ledger (10^8 Fixed-Point) & Trial Balance */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+        <div className="lg:col-span-5 bg-[var(--bg-surface)] border border-[var(--border-subtle)] rounded-lg overflow-hidden">
+          <div className="px-4 py-3 border-b border-[var(--border-subtle)] flex items-center justify-between gap-2">
+            <div>
+              <h2 className="font-display text-sm font-semibold">
+                Double-Entry GL Trial Balance (10⁸ Fixed-Point)
+              </h2>
+              <div className="text-[11px] font-mono text-[var(--text-muted)]">
+                Exact Debit = Credit integer invariant
+              </div>
+            </div>
+            <span
+              className={`font-mono text-xs font-semibold ${
+                snapshot.ledgerIntegral !== false ? 'text-[var(--positive)]' : 'text-[var(--negative)]'
+              }`}
+            >
+              {snapshot.ledgerIntegral !== false ? 'BALANCED' : 'IMBALANCE'}
+            </span>
+          </div>
+          <table className="w-full text-xs">
+            <thead>
+              <tr className="text-[var(--text-muted)] border-b border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] text-left">
+                <th className="py-2 px-3 font-medium">Acct</th>
+                <th className="py-2 px-3 font-medium text-right">Debit</th>
+                <th className="py-2 px-3 font-medium text-right">Credit</th>
+                <th className="py-2 px-3 font-medium text-right">Net</th>
+              </tr>
+            </thead>
+            <tbody>
+              {trialBalance.length === 0 ? (
+                <tr>
+                  <td colSpan={4} className="py-6 text-center text-[var(--text-muted)]">
+                    No Double-Entry GL postings yet.
+                  </td>
+                </tr>
+              ) : (
+                trialBalance.map((row) => (
+                  <tr key={row.accountCode} className="border-b border-[var(--border-subtle)]/50 font-mono tabular-nums">
+                    <td className="py-2 px-3">
+                      <span className="font-semibold text-[var(--accent-teal)]">{row.accountCode}</span>{' '}
+                      <span className="font-sans text-[var(--text-secondary)]">{row.accountName}</span>
+                    </td>
+                    <td className="py-2 px-3 text-right">${row.debitTotal.toFixed(2)}</td>
+                    <td className="py-2 px-3 text-right">${row.creditTotal.toFixed(2)}</td>
+                    <td className="py-2 px-3 text-right font-semibold">${row.netBalance.toFixed(2)}</td>
+                  </tr>
+                ))
+              )}
+            </tbody>
+          </table>
+        </div>
+
+        <div className="lg:col-span-7 bg-[var(--bg-surface)] border border-[var(--border-subtle)] rounded-lg overflow-hidden">
+          <div className="px-4 py-3 border-b border-[var(--border-subtle)] flex items-center justify-between gap-2">
+            <h2 className="font-display text-sm font-semibold">
+              GL Journal Batches ({env} · {glBatches.length})
+            </h2>
+            <span className="text-[11px] font-mono text-[var(--text-muted)]">
+              Click a batch to inspect balanced debit/credit legs
+            </span>
+          </div>
+          <div className="overflow-x-auto max-h-72">
+            <table className="w-full text-xs">
+              <thead>
+                <tr className="text-[var(--text-muted)] border-b border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] text-left">
+                  <th className="py-2 px-3 font-medium">Event / Note</th>
+                  <th className="py-2 px-3 font-medium text-right">Debit</th>
+                  <th className="py-2 px-3 font-medium text-right">Credit</th>
+                  <th className="py-2 px-3 font-medium text-right">Status</th>
+                </tr>
+              </thead>
+              <tbody>
+                {glBatches.length === 0 ? (
+                  <tr>
+                    <td colSpan={4} className="py-6 text-center text-[var(--text-muted)]">
+                      No GL batches posted for {env} yet. Execute a trade or Top-Up {env}.
+                    </td>
+                  </tr>
+                ) : (
+                  glBatches.slice(0, 25).map((batch) => {
+                    const expanded = expandedBatchId === batch.batchId;
+                    return (
+                      <React.Fragment key={batch.batchId}>
+                        <tr
+                          onClick={() =>
+                            setExpandedBatchId(expanded ? null : batch.batchId)
+                          }
+                          className="cursor-pointer border-b border-[var(--border-subtle)]/50 hover:bg-[var(--bg-input)]/40 font-mono tabular-nums"
+                        >
+                          <td className="py-2 px-3">
+                            <div className="font-semibold text-[var(--accent-gold)]">
+                              {batch.eventType} {batch.brokerEpic ? `· ${batch.brokerEpic}` : ''}
+                            </div>
+                            <div className="font-sans text-[11px] text-[var(--text-muted)] truncate max-w-xs">
+                              {batch.note}
+                            </div>
+                          </td>
+                          <td className="py-2 px-3 text-right">
+                            ${(batch.totalDebitScaled / 1e8).toFixed(2)}
+                          </td>
+                          <td className="py-2 px-3 text-right">
+                            ${(batch.totalCreditScaled / 1e8).toFixed(2)}
+                          </td>
+                          <td
+                            className={`py-2 px-3 text-right font-semibold ${
+                              batch.isBalanced ? 'text-[var(--positive)]' : 'text-[var(--negative)]'
+                            }`}
+                          >
+                            {batch.isBalanced ? 'BALANCED' : 'ERR'}
+                          </td>
+                        </tr>
+                        {expanded && (
+                          <tr className="bg-[var(--bg-input)]/60 border-b border-[var(--border-subtle)]">
+                            <td colSpan={4} className="p-2.5">
+                              <div className="space-y-1 font-mono text-[11px]">
+                                {batch.entries.map((e) => (
+                                  <div key={e.entryId} className="flex items-center justify-between gap-2">
+                                    <span>
+                                      {e.accountCode} {e.accountName} · {e.memo}
+                                    </span>
+                                    <span className="tabular-nums">
+                                      Dr ${(e.debitScaled / 1e8).toFixed(2)} / Cr $
+                                      {(e.creditScaled / 1e8).toFixed(2)}
+                                    </span>
+                                  </div>
+                                ))}
+                              </div>
+                            </td>
+                          </tr>
+                        )}
+                      </React.Fragment>
+                    );
+                  })
+                )}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      {/* Skill Attribution & Forensic Black Box Trade Dossiers */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+        <div className="lg:col-span-4 bg-[var(--bg-surface)] border border-[var(--border-subtle)] rounded-lg overflow-hidden">
+          <div className="px-4 py-3 border-b border-[var(--border-subtle)] font-display text-sm font-semibold">
+            Skill Attribution ({env})
+          </div>
+          {skillAttribution.length === 0 ? (
+            <div className="py-8 text-center text-xs text-[var(--text-muted)]">
+              Attribution populates automatically from Trade Dossiers.
+            </div>
+          ) : (
+            <table className="w-full text-xs">
+              <thead>
+                <tr className="text-[var(--text-muted)] border-b border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] text-left">
+                  <th className="py-2 px-3 font-medium">Skill</th>
+                  <th className="py-2 px-3 font-medium text-right">Trades</th>
+                  <th className="py-2 px-3 font-medium text-right">Win %</th>
+                  <th className="py-2 px-3 font-medium text-right">Pips / USD</th>
+                </tr>
+              </thead>
+              <tbody>
+                {skillAttribution.map((row) => {
+                  const winPct = row.closed > 0 ? Math.round((row.wins / row.closed) * 100) : 0;
+                  return (
+                    <tr key={row.skillId} className="border-b border-[var(--border-subtle)]/50 font-mono tabular-nums">
+                      <td className="py-2 px-3 font-semibold">{row.skillId}</td>
+                      <td className="py-2 px-3 text-right">{row.trades}</td>
+                      <td className="py-2 px-3 text-right">{winPct}%</td>
+                      <td
+                        className={`py-2 px-3 text-right font-semibold ${
+                          row.pips >= 0 ? 'text-[var(--positive)]' : 'text-[var(--negative)]'
+                        }`}
+                      >
+                        {row.pips >= 0 ? '+' : ''}
+                        {row.pips.toFixed(1)}p (${row.usd.toFixed(2)})
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          )}
+        </div>
+
+        <div className="lg:col-span-8 bg-[var(--bg-surface)] border border-[var(--border-subtle)] rounded-lg overflow-hidden">
+          <div className="px-4 py-3 border-b border-[var(--border-subtle)] flex items-center justify-between gap-2">
+            <h2 className="font-display text-sm font-semibold">
+              Forensic Black Box Trade Dossiers ({env} · {envDossiers.length})
+            </h2>
+            <span className="font-mono text-[11px] text-[var(--text-muted)]">
+              MAE/MFE, Ghosted Theses, 8 Risk Checks &amp; Export
+            </span>
+          </div>
+          <div className="overflow-x-auto max-h-72">
+            <table className="w-full text-xs">
+              <thead>
+                <tr className="text-[var(--text-muted)] border-b border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] text-left">
+                  <th className="py-2 px-3 font-medium">Epic / Side</th>
+                  <th className="py-2 px-3 font-medium">Skill / Origin</th>
+                  <th className="py-2 px-3 font-medium text-right">MFE / MAE</th>
+                  <th className="py-2 px-3 font-medium text-right">Realized</th>
+                  <th className="py-2 px-3 font-medium">Status</th>
+                  <th className="py-2 px-3 font-medium text-right">Black Box</th>
+                </tr>
+              </thead>
+              <tbody>
+                {envDossiers.length === 0 ? (
+                  <tr>
+                    <td colSpan={6} className="py-8 text-center text-[var(--text-muted)]">
+                      No forensic trade dossiers recorded for {env} yet.
+                    </td>
+                  </tr>
+                ) : (
+                  envDossiers.slice(0, 30).map((dos) => (
+                    <tr key={dos.dossierId} className="border-b border-[var(--border-subtle)]/50 font-mono tabular-nums">
+                      <td className="py-2 px-3">
+                        <span className="font-semibold">{dos.brokerEpic}</span>{' '}
+                        <span
+                          className={
+                            dos.direction === 'BUY' ? 'text-[var(--positive)]' : 'text-[var(--negative)]'
+                          }
+                        >
+                          {dos.direction}
+                        </span>
+                      </td>
+                      <td className="py-2 px-3 text-[var(--text-secondary)]">
+                        {dos.skillId} · {dos.origin}
+                      </td>
+                      <td className="py-2 px-3 text-right">
+                        <span className="text-[var(--positive)]">+{dos.maxFavorablePips.toFixed(1)}</span>
+                        {' / '}
+                        <span className="text-[var(--negative)]">-{dos.maxAdversePips.toFixed(1)}</span>
+                      </td>
+                      <td
+                        className={`py-2 px-3 text-right font-semibold ${
+                          dos.realizedPips >= 0 ? 'text-[var(--positive)]' : 'text-[var(--negative)]'
+                        }`}
+                      >
+                        {dos.realizedPips >= 0 ? '+' : ''}
+                        {dos.realizedPips.toFixed(1)}p
+                      </td>
+                      <td className="py-2 px-3">{dos.status}</td>
+                      <td className="py-2 px-3 text-right">
+                        <button
+                          type="button"
+                          onClick={() => setSelectedDossier(dos)}
+                          className="px-2.5 py-1 rounded border border-[var(--border-subtle)] hover:border-[var(--accent-teal)]"
+                        >
+                          Inspect
+                        </button>
+                      </td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      {/* Capital & Transaction Ledger */}
+      <div className="bg-[var(--bg-surface)] border border-[var(--border-subtle)] rounded-lg overflow-hidden">
+        <div className="px-4 py-3 border-b border-[var(--border-subtle)] flex items-center justify-between gap-2">
+          <span className="font-display text-sm font-semibold">
+            Capital &amp; Trade Settlement Ledger ({env} · {envLedger.length})
+          </span>
+          <span className="text-[11px] font-mono text-[var(--text-muted)]">
+            Deduplicated by externalRef · External cashflows isolated from trading P&amp;L
+          </span>
+        </div>
+        <div className="overflow-x-auto max-h-72">
+          <table className="w-full text-xs">
+            <thead>
+              <tr className="text-[var(--text-muted)] border-b border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] text-left">
+                <th className="py-2 px-3 font-medium">Time</th>
+                <th className="py-2 px-3 font-medium">Type</th>
+                <th className="py-2 px-3 font-medium">Instrument / Ref</th>
+                <th className="py-2 px-3 font-medium text-right">Gross</th>
+                <th className="py-2 px-3 font-medium text-right">Comm / Fin</th>
+                <th className="py-2 px-3 font-medium text-right">Net Impact</th>
+                <th className="py-2 px-3 font-medium">Note</th>
+              </tr>
+            </thead>
+            <tbody>
+              {envLedger.length === 0 ? (
+                <tr>
+                  <td colSpan={7} className="py-6 text-center text-[var(--text-muted)]">
+                    No ledger events recorded for {env} yet. Execute a trade, post a cashflow, or click Sync Ledger.
+                  </td>
+                </tr>
+              ) : (
+                envLedger.slice(0, 40).map((tx) => (
+                  <tr key={tx.txId} className="border-b border-[var(--border-subtle)]/50 hover:bg-[var(--bg-input)]/40">
+                    <td className="py-2 px-3 font-mono text-[11px] whitespace-nowrap tabular-nums">
+                      {new Date(tx.executedAt).toLocaleString()}
+                    </td>
+                    <td className="py-2 px-3 font-mono text-[11px] font-semibold">{tx.type}</td>
+                    <td className="py-2 px-3 font-mono text-[11px]">
+                      {tx.brokerEpic ?? tx.accountId}
+                    </td>
+                    <td className="py-2 px-3 text-right font-mono tabular-nums">
+                      {tx.grossAmount >= 0 ? '+' : ''}${tx.grossAmount.toFixed(2)}
+                    </td>
+                    <td className="py-2 px-3 text-right font-mono tabular-nums text-[var(--text-muted)]">
+                      -${tx.commission.toFixed(2)} / {tx.financing >= 0 ? '+' : ''}${tx.financing.toFixed(2)}
+                    </td>
+                    <td
+                      className={`py-2 px-3 text-right font-mono tabular-nums font-semibold ${
+                        tx.netAmount >= 0 ? 'text-[var(--positive)]' : 'text-[var(--negative)]'
+                      }`}
+                    >
+                      {tx.netAmount >= 0 ? '+' : ''}${tx.netAmount.toFixed(2)}
+                    </td>
+                    <td className="py-2 px-3 text-[var(--text-secondary)] max-w-xs truncate">
+                      {tx.note}
+                    </td>
+                  </tr>
+                ))
+              )}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      {selectedDossier && (
+        <TradeDossierModal
+          dossier={selectedDossier}
+          onClose={() => setSelectedDossier(null)}
+        />
+      )}
     </div>
   );
 }

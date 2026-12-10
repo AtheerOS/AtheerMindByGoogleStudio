@@ -3,10 +3,10 @@
 ## 1. Data Invariants
 
 1. **Identity & Email Verification**: Every Firestore read and write requires `request.auth != null`, `request.auth.token.email_verified == true`, and path/ownership binding `userId == request.auth.uid && data.ownerId == request.auth.uid`.
-2. **Strict Schema Containment**: Every collection (`preferences`, `workspaces`, `journal`, `backtests`) enforces exact required/allowed keys (`hasAll` + `hasOnly` on `create`, `affectedKeys().hasOnly(...)` on `update`), strict primitive types, bounded string lengths, and finite numeric ranges.
+2. **Strict Schema Containment**: Every collection (`preferences`, `workspaces`, `journal`, `backtests`, `glBatches`, `dossiers`) enforces exact required/allowed keys (`hasAll` + `hasOnly` on `create`, `affectedKeys().hasOnly(...)` on `update`), strict primitive types, bounded string lengths, and finite numeric ranges.
 3. **Immutable Audit Timestamps & Ownership**: `createdAt` and `ownerId` are immutable after creation; `createdAt == request.time` on `create` and `updatedAt == request.time` on both `create` and `update`.
 4. **No Secret Material in Firestore**: Capital.com API keys, passwords, security tokens, and operator passcodes are NEVER stored in Firestore.
-5. **Bounded Arrays & Safe IDs**: Document path IDs and embedded IDs must match `^[a-zA-Z0-9_-]+$` and `<= 128` chars; bounded arrays (`widgetIds`) must satisfy `size() >= 1 && size() <= 16`.
+5. **Bounded Arrays & Safe IDs**: Document path IDs and embedded IDs must match `^[a-zA-Z0-9_-]+$` and `<= 128` chars; bounded arrays (`widgetIds`) must satisfy `size() >= 1 && size() <= 16`. Double-Entry `GlBatchSummary` documents enforce `totalDebitScaled == totalCreditScaled` and `isBalanced == true`.
 6. **Zero Blanket Reads or Client Query Delegation**: Every `allow list` rule explicitly evaluates `resource.data.ownerId == request.auth.uid`.
 
 ## 2. The "Dirty Dozen" Adversarial Payloads (Must All Return `PERMISSION_DENIED`)

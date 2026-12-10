@@ -177,7 +177,7 @@ function buildCandlestickVectorSvg(): string {
     <text x="626" y="128" font-family="Helvetica, Arial, sans-serif" font-size="10" fill="#b91c1c">Upper Wick >= 42% of Range</text>
     <text x="626" y="148" font-family="Helvetica, Arial, sans-serif" font-size="10" fill="#475569">Sellers rejected breakout</text>
     <text x="626" y="176" font-family="Helvetica, Arial, sans-serif" font-size="10" fill="#0f172a">ClosePosInRange &lt;= 42%</text>
-    <text x="488" y="236" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="bold" fill="#b91c1c">Triggers PARTIAL_CLOSE or TAKE_PROFIT_NOW on Longs</text>
+    <text x="488" y="236" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="bold" fill="#b91c1c">Triggers PARTIAL_CLOSE or EARLY_EXIT on Longs</text>
   </svg>`;
 }
 
@@ -570,13 +570,13 @@ export async function generatePlatformPdfGuide(snapshot: WorkstationSnapshot | n
   );
   drawImageFit(
     activeMmd,
-    'Figure 6.2 — 5-State Active Position Action Tree: EXIT_FLAT, TAKE_PROFIT_NOW, PARTIAL_CLOSE, TRAIL_STOP, HOLD.',
+    'Figure 6.2 — 8-State Active Position Action Tree: EMERGENCY_EXIT, STRUCTURAL_EXIT, OPPORTUNITY_ROTATION, EARLY_EXIT, PARTIAL_CLOSE, TRAIL_STOP, PROTECT_PROFIT, HOLD.',
     72,
     '6. Active Trade Management'
   );
   drawCallout(
     'Expected Value Hold Equation vs Opportunity Cost',
-    'EV_hold = P(Target) * RemainingUpside(R) - P(Stop) * DownsideRisk(R) - SpreadDrag(R) - HoldingDrag(R). If a competing watchlist instrument offers BestAltEV(R) such that OpportunityCost = BestAltEV - max(0, EV_hold) exceeds the asset-class switch threshold while profit >= +0.7R, ATIE executes TAKE_PROFIT_NOW to rotate capital immediately.',
+    'EV_hold = P(Target) * RemainingUpside(R) - P(Stop) * DownsideRisk(R) - SpreadDrag(R) - HoldingDrag(R). If a feasible competing setup offers NetAltEV(R) such that OpportunityCost exceeds the asset-class switch threshold while profit >= +0.55R, ATIE executes OPPORTUNITY_ROTATION to reallocate capital cleanly.',
     '6. Active Trade Management'
   );
 
@@ -631,7 +631,7 @@ export async function generatePlatformPdfGuide(snapshot: WorkstationSnapshot | n
   );
   drawParagraph(
     'Protective Exit Precedence (ADR-001)',
-    'Trailing stop tightening (TRAIL_STOP), step-quantized PARTIAL_CLOSE, TAKE_PROFIT_NOW, and EXIT_FLAT are classified as risk-reducing or capital-protecting actions. Therefore they are NEVER blocked by Emergency New-Entry Halts or Daily Loss Caps—while strictly enforcing an active broker session, TRADEABLE market status, and VALID quote quality.',
+    'PROTECT_PROFIT, TRAIL_STOP, step-quantized PARTIAL_CLOSE, EARLY_EXIT, OPPORTUNITY_ROTATION, STRUCTURAL_EXIT, and EMERGENCY_EXIT are classified as risk-reducing or capital-protecting actions. They bypass new-entry Emergency Halts or Daily Loss Caps—while strictly enforcing an active broker session, TRADEABLE market status, VALID quote quality, and confirmed broker settlement.',
     '7. Backtesting, OMS Safety & Troubleshooting'
   );
   drawParagraph(

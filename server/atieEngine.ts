@@ -230,7 +230,7 @@ export function extractCandlestickMicrostructure(
     (bullAbsorption ? 18 : bearAbsorption ? -18 : 0);
   const momentumScore = Math.max(-100, Math.min(100, Math.round(rawMomentum)));
 
-  const summary = `${battleVerdict} (body ${(bodyRatio * 100).toFixed(0)}%, lowerWick ${(lowerWickRatio * 100).toFixed(0)}%, upperWick ${(upperWickRatio * 100).toFixed(0)}%, closePos ${(closePosInRange * 100).toFixed(0)}%${liquiditySweep !== 'NONE' ? `, ${liquiditySweep}` : ''})`;
+  const summary = `Level-1/OHLC proxy: ${battleVerdict} (body ${(bodyRatio * 100).toFixed(0)}%, lowerWick ${(lowerWickRatio * 100).toFixed(0)}%, upperWick ${(upperWickRatio * 100).toFixed(0)}%, closePos ${(closePosInRange * 100).toFixed(0)}%${liquiditySweep !== 'NONE' ? `, ${liquiditySweep}` : ''})`;
 
   return {
     timestamp: bar.timestamp,
@@ -258,6 +258,54 @@ function roundToInstrumentTick(value: number, tickSize?: number): number {
   const tickStr = tickSize.toString();
   const decimals = tickStr.includes('.') ? Math.min(6, tickStr.split('.')[1].length) : 0;
   return Number((Math.round(value / tickSize) * tickSize).toFixed(decimals));
+}
+
+/**
+ * Continuously updates monotonic Maximum Favorable Excursion (MFE) and
+ * Maximum Adverse Excursion (MAE) price & R telemetry on an open position.
+ */
+export function updatePositionExcursionTelemetry(
+  pos: Position,
+  markPrice: number,
+  fallbackRiskPct = 0.006
+): void {
+  if (!Number.isFinite(markPrice) || markPrice <= 0 || !Number.isFinite(pos.entryPrice) || pos.entryPrice <= 0) {
+    return;
+  }
+  if (pos.initialSize === undefined) {
+    pos.initialSize = pos.size;
+  }
+  const prevFav = pos.maxFavorablePrice ?? pos.entryPrice;
+  const prevAdv = pos.maxAdversePrice ?? pos.entryPrice;
+  if (pos.direction === 'BUY') {
+    pos.maxFavorablePrice = Math.max(prevFav, markPrice, pos.entryPrice);
+    pos.maxAdversePrice = Math.min(prevAdv, markPrice, pos.entryPrice);
+  } else {
+    pos.maxFavorablePrice = Math.min(prevFav, markPrice, pos.entryPrice);
+    pos.maxAdversePrice = Math.max(prevAdv, markPrice, pos.entryPrice);
+  }
+
+  const slOnRiskSide =
+    pos.stopLoss !== null &&
+    Number.isFinite(pos.stopLoss) &&
+    (pos.direction === 'BUY' ? pos.stopLoss < pos.entryPrice : pos.stopLoss > pos.entryPrice);
+  const baseRiskDist = slOnRiskSide
+    ? Math.max(pos.entryPrice * 0.002, Math.abs(pos.entryPrice - (pos.stopLoss as number)))
+    : Math.max(pos.entryPrice * fallbackRiskPct, 1e-8);
+
+  const favDist =
+    pos.direction === 'BUY'
+      ? Math.max(0, pos.maxFavorablePrice - pos.entryPrice)
+      : Math.max(0, pos.entryPrice - pos.maxFavorablePrice);
+  const advDist =
+    pos.direction === 'BUY'
+      ? Math.max(0, pos.entryPrice - pos.maxAdversePrice)
+      : Math.max(0, pos.maxAdversePrice - pos.entryPrice);
+
+  const computedMfeR = Number((favDist / baseRiskDist).toFixed(2));
+  const computedMaeR = Number((advDist / baseRiskDist).toFixed(2));
+  pos.mfeR = Math.max(pos.mfeR ?? 0, computedMfeR);
+  pos.maeR = Math.max(pos.maeR ?? 0, computedMaeR);
 }
 
 /**
@@ -316,6 +364,64 @@ export function computeRatchetedTrailingStop(params: {
 }
 
 /**
+ * Computes progressive profit-protection stop (breakeven + execution buffer or partial profit floor)
+ * strictly honoring broker minimum stop distance and monotonic tightening.
+ */
+export function computeProfitProtectStop(params: {
+  direction: OrderDirection;
+  entryPrice: number;
+  markPrice: number;
+  spread: number;
+  unrealizedR: number;
+  riskUnit: number;
+  currentStopLoss: number | null;
+  tickSize?: number;
+  minStopDistancePct?: number;
+}): { suggestedStop: number | null; tightened: boolean } {
+  const {
+    direction,
+    entryPrice,
+    markPrice,
+    spread,
+    unrealizedR,
+    riskUnit,
+    currentStopLoss,
+    tickSize,
+    minStopDistancePct = 0.05,
+  } = params;
+  if (!Number.isFinite(markPrice) || markPrice <= 0 || !Number.isFinite(entryPrice) || entryPrice <= 0) {
+    return { suggestedStop: currentStopLoss, tightened: false };
+  }
+  const minBrokerDist = markPrice * (minStopDistancePct / 100);
+  // Lock breakeven+buffer once >= 0.65R, or lock +0.25R/+0.4R floor as gains extend
+  const lockFractionR = unrealizedR >= 1.1 ? 0.35 : unrealizedR >= 0.85 ? 0.18 : 0.04;
+  const lockOffset = Math.max(spread * 0.3, markPrice * 0.00012, riskUnit * lockFractionR);
+  const rawProtect = direction === 'BUY' ? entryPrice + lockOffset : entryPrice - lockOffset;
+  const candidate = roundToInstrumentTick(rawProtect, tickSize);
+
+  const validBrokerDist =
+    direction === 'BUY'
+      ? markPrice - candidate >= minBrokerDist
+      : candidate - markPrice >= minBrokerDist;
+  const protectsEntry =
+    direction === 'BUY' ? candidate > entryPrice : candidate < entryPrice;
+  if (!validBrokerDist || !protectsEntry || candidate <= 0) {
+    return { suggestedStop: currentStopLoss, tightened: false };
+  }
+
+  const strictlyTighter =
+    currentStopLoss === null ||
+    !Number.isFinite(currentStopLoss) ||
+    (direction === 'BUY'
+      ? candidate > currentStopLoss + (tickSize ?? 1e-6) * 0.5
+      : candidate < currentStopLoss - (tickSize ?? 1e-6) * 0.5);
+  if (!strictlyTighter) {
+    return { suggestedStop: currentStopLoss, tightened: false };
+  }
+  return { suggestedStop: candidate, tightened: true };
+}
+
+/**
  * Quantizes partial-close order size to broker step size and rolls tiny remainders (< minDealSize)
  * cleanly into a full position close so dust units are never stranded.
  */
@@ -348,10 +454,20 @@ export function quantizePartialCloseSize(params: {
   };
 }
 
+export interface CompetingAlternativeInput {
+  epic: string;
+  expectedValueR: number;
+  netExpectedValueAfterSwitchR?: number;
+  spreadCostR?: number;
+  marginRequired?: number;
+  feasibleAfterCosts?: boolean;
+  correlationPenaltyR?: number;
+}
+
 /**
- * Evaluates an open position at time t using causal candlestick buyer-seller microstructure,
- * current R-multiple progress, market regime, and competing setup opportunity cost to decide
- * whether to HOLD, TRAIL_STOP, PARTIAL_CLOSE, TAKE_PROFIT_NOW, or EXIT_FLAT.
+ * Evaluates an open position at time t across Price Action, Performance Telemetry (MFE/MAE),
+ * Honest Heuristic EV_hold, and Cost-Adjusted Opportunity Cost to emit one of 8 adaptive actions:
+ * HOLD | PROTECT_PROFIT | TRAIL_STOP | PARTIAL_CLOSE | EARLY_EXIT | STRUCTURAL_EXIT | OPPORTUNITY_ROTATION | EMERGENCY_EXIT.
  */
 export function evaluateActivePositionDecision(params: {
   position: Position;
@@ -359,18 +475,23 @@ export function evaluateActivePositionDecision(params: {
   quote: MarketQuote | undefined;
   candles: Candle[];
   higherTfCandles?: Candle[];
-  bestAlternative?: { epic: string; expectedValueR: number } | null;
+  bestAlternative?: CompetingAlternativeInput | null;
   partialAlreadyTaken?: boolean;
   holdingBars?: number;
+  marginLevelPct?: number | null;
+  marginWarningThresholdPct?: number;
 }): ActiveTradeDecision {
   const {
     position,
     instrument,
     quote,
     candles,
+    higherTfCandles,
     bestAlternative,
     partialAlreadyTaken = false,
     holdingBars,
+    marginLevelPct,
+    marginWarningThresholdPct = 120,
   } = params;
   const nowIso = new Date().toISOString();
   const sorted = [...candles].sort(
@@ -397,12 +518,48 @@ export function evaluateActivePositionDecision(params: {
   const atr14 =
     atrSeries[completedIdx] ?? Math.max(lastClose * 0.005, instrument.spec.tickSize || 0.0001);
   const micro = extractCandlestickMicrostructure(sorted, quote, atr14, completedIdx);
+  const prevMicro =
+    completedIdx >= 2 ? extractCandlestickMicrostructure(sorted, quote, atr14, completedIdx - 1) : null;
   const spec = getAssetClassActiveSpec(instrument.assetClass);
+
+  // Support / resistance reaction & failed breakout detection over prior 20 completed bars
+  let rangeHigh = -Infinity;
+  let rangeLow = Infinity;
+  const srStart = Math.max(0, completedIdx - 20);
+  for (let k = srStart; k < completedIdx; k++) {
+    rangeHigh = Math.max(rangeHigh, sorted[k].highBid);
+    rangeLow = Math.min(rangeLow, sorted[k].lowBid);
+  }
+  const nearResistance = Number.isFinite(rangeHigh) && lastClose >= rangeHigh - atr14 * 0.2;
+  const nearSupport = Number.isFinite(rangeLow) && lastClose <= rangeLow + atr14 * 0.2;
+  const momentumAcceleration = prevMicro ? micro.momentumScore - prevMicro.momentumScore : 0;
+
+  let higherTfTrend: 'UP' | 'DOWN' | 'FLAT' | 'UNAVAILABLE' = 'UNAVAILABLE';
+  if (higherTfCandles && higherTfCandles.length >= 25) {
+    const hSorted = [...higherTfCandles].sort(
+      (a, b) => Date.parse(a.timestamp) - Date.parse(b.timestamp)
+    );
+    const hCloses = hSorted.map((c) => c.closeBid);
+    const hFast = computeEMA(hCloses, 12);
+    const hSlow = computeEMA(hCloses, 36);
+    const hAtr = computeATR(hSorted, 14);
+    const hIdx = hSorted.length - 2;
+    const hf = hFast[hIdx];
+    const hs = hSlow[hIdx];
+    const ha = hAtr[hIdx] ?? 1;
+    if (hf !== null && hs !== null && ha > 0) {
+      const diff = (hf - hs) / ha;
+      higherTfTrend = diff > 0.3 ? 'UP' : diff < -0.3 ? 'DOWN' : 'FLAT';
+    }
+  }
 
   const markPrice =
     position.direction === 'BUY'
       ? quote?.bid ?? position.currentBid ?? lastClose
       : quote?.ask ?? position.currentAsk ?? lastClose;
+
+  updatePositionExcursionTelemetry(position, markPrice);
+
   const slOnRiskSide =
     position.stopLoss !== null &&
     Number.isFinite(position.stopLoss) &&
@@ -418,6 +575,9 @@ export function evaluateActivePositionDecision(params: {
       ? markPrice - position.entryPrice
       : position.entryPrice - markPrice;
   const unrealizedR = Number((directionalPnlDist / Math.max(riskUnit, 1e-8)).toFixed(2));
+  const mfeR = Number((position.mfeR ?? Math.max(0, unrealizedR)).toFixed(2));
+  const maeR = Number((position.maeR ?? Math.max(0, -unrealizedR)).toFixed(2));
+  const profitGivebackR = Number(Math.max(0, mfeR - unrealizedR).toFixed(2));
 
   const targetDist =
     position.takeProfit !== null && Number.isFinite(position.takeProfit)
@@ -425,19 +585,26 @@ export function evaluateActivePositionDecision(params: {
       : riskUnit * 2.1;
   const targetR = Math.max(0.8, targetDist / Math.max(riskUnit, 1e-8));
 
+  const openedMs = Date.parse(position.openedAt);
+  const timeInPositionMinutes = Number.isFinite(openedMs)
+    ? Math.max(1, Math.round(Math.max(0, Date.now() - openedMs) / 60_000))
+    : 15;
   const estimatedBarsHeld =
     typeof holdingBars === 'number'
       ? holdingBars
-      : Math.max(
-          1,
-          Math.round(
-            Math.max(0, Date.now() - Date.parse(position.openedAt)) / (15 * 60_000)
-          )
-        );
+      : Math.max(1, Math.round(timeInPositionMinutes / 15));
 
-  // Align directional candlestick & regime score with position side (+1 aligned, -1 opposing)
+  // Align directional candlestick, velocity, and higher-TF score with position side
   const dirSign = position.direction === 'BUY' ? 1 : -1;
   const candleBiasAligned = (micro.momentumScore / 100) * dirSign;
+  const accelAligned = (momentumAcceleration / 100) * dirSign;
+  const htfOpposing =
+    (position.direction === 'BUY' && higherTfTrend === 'DOWN') ||
+    (position.direction === 'SELL' && higherTfTrend === 'UP');
+  const htfAligned =
+    (position.direction === 'BUY' && higherTfTrend === 'UP') ||
+    (position.direction === 'SELL' && higherTfTrend === 'DOWN');
+
   const regimeAligned =
     (position.direction === 'BUY' &&
       (reg.regime === 'TRENDING_UP' ||
@@ -452,10 +619,12 @@ export function evaluateActivePositionDecision(params: {
   const opposingAbsorption =
     (position.direction === 'BUY' &&
       (micro.battleVerdict === 'SELLER_ABSORPTION' ||
-        micro.liquiditySweep === 'BEAR_SWEEP_REJECT')) ||
+        micro.liquiditySweep === 'BEAR_SWEEP_REJECT' ||
+        (nearResistance && candleBiasAligned < -0.15))) ||
     (position.direction === 'SELL' &&
       (micro.battleVerdict === 'BUYER_ABSORPTION' ||
-        micro.liquiditySweep === 'BULL_SWEEP_REJECT'));
+        micro.liquiditySweep === 'BULL_SWEEP_REJECT' ||
+        (nearSupport && candleBiasAligned < -0.15)));
 
   const alignedAbsorption =
     (position.direction === 'BUY' &&
@@ -465,24 +634,32 @@ export function evaluateActivePositionDecision(params: {
       (micro.battleVerdict === 'SELLER_ABSORPTION' ||
         micro.liquiditySweep === 'BEAR_SWEEP_REJECT'));
 
+  // Heuristic conditional estimates (explicitly tagged HEURISTIC_ESTIMATE, not calibrated probabilities)
   const progressRatio = Math.min(1, Math.max(-0.8, unrealizedR / Math.max(targetR, 1)));
   let probTargetHit =
     0.44 +
     progressRatio * 0.16 +
     candleBiasAligned * 0.14 +
+    Math.max(-0.06, Math.min(0.06, accelAligned * 0.08)) +
     (regimeAligned ? 0.08 : regimeOpposing ? -0.16 : 0) +
+    (htfAligned ? 0.05 : htfOpposing ? -0.1 : 0) +
     (alignedAbsorption ? 0.06 : opposingAbsorption ? -0.14 : 0);
   probTargetHit = Number(Math.min(0.9, Math.max(0.08, probTargetHit)).toFixed(3));
 
   let probStopHit =
     0.34 -
     progressRatio * 0.12 -
-    candleBiasAligned * 0.12 +
+    candleBiasAligned * 0.12 -
+    Math.max(-0.05, Math.min(0.05, accelAligned * 0.06)) +
     (regimeOpposing ? 0.18 : regimeAligned ? -0.06 : 0) +
+    (htfOpposing ? 0.08 : 0) +
     (opposingAbsorption ? 0.14 : 0);
   probStopHit = Number(
     Math.min(0.95 - probTargetHit, Math.max(0.05, probStopHit)).toFixed(3)
   );
+
+  const spread = quote?.spread ?? Math.max(0, position.currentAsk - position.currentBid);
+  const spreadToAtrPct = atr14 > 0 ? Number(((spread / atr14) * 100).toFixed(1)) : 0;
 
   const trailCalc = computeRatchetedTrailingStop({
     direction: position.direction,
@@ -494,43 +671,70 @@ export function evaluateActivePositionDecision(params: {
     minStopDistancePct: instrument.spec.minStopDistancePct,
   });
 
+  const protectCalc = computeProfitProtectStop({
+    direction: position.direction,
+    entryPrice: position.entryPrice,
+    markPrice,
+    spread,
+    unrealizedR,
+    riskUnit,
+    currentStopLoss: position.stopLoss,
+    tickSize: instrument.spec.tickSize,
+    minStopDistancePct: instrument.spec.minStopDistancePct,
+  });
+
   const managedStopForEv =
-    unrealizedR >= spec.minProfitForTrailingR &&
-    trailCalc.tightened &&
-    trailCalc.suggestedStop !== null
+    unrealizedR >= spec.minProfitForTrailingR && trailCalc.tightened && trailCalc.suggestedStop !== null
       ? trailCalc.suggestedStop
+      : (unrealizedR >= 0.65 || (mfeR >= 0.9 && unrealizedR >= 0.35)) &&
+        protectCalc.tightened &&
+        protectCalc.suggestedStop !== null
+      ? protectCalc.suggestedStop
       : position.stopLoss;
 
-  const remainingUpsideR = Math.max(0.15, targetR - Math.max(0, unrealizedR));
-  const downsideRiskR =
-    managedStopForEv !== null
-      ? Math.max(
-          0.1,
-          Math.abs(markPrice - managedStopForEv) / Math.max(riskUnit, 1e-8)
-        )
-      : 1.0;
+  const remainingTargetR = Number(Math.max(0.15, targetR - Math.max(0, unrealizedR)).toFixed(3));
+  const downsideRiskR = Number(
+    (managedStopForEv !== null
+      ? Math.max(0.08, Math.abs(markPrice - managedStopForEv) / Math.max(riskUnit, 1e-8))
+      : 1.0
+    ).toFixed(3)
+  );
   const spreadDragR =
-    riskUnit > 0
-      ? ((quote?.spread ?? Math.max(0, position.currentAsk - position.currentBid)) / riskUnit) *
-        0.5
-      : 0.05;
-  const holdingDragR = Math.min(0.12, estimatedBarsHeld * 0.004);
+    riskUnit > 0 ? (spread / riskUnit) * 0.55 : 0.05;
+  const overnightFeePct = Math.abs(
+    position.direction === 'BUY'
+      ? instrument.spec.overnightFeeLongPct ?? 0
+      : instrument.spec.overnightFeeShortPct ?? 0
+  );
+  const holdDays = timeInPositionMinutes / 1440;
+  const financingDragR =
+    riskUnit > 0 && markPrice > 0
+      ? Math.min(0.15, ((overnightFeePct / 100) * markPrice * Math.max(0.25, holdDays)) / riskUnit)
+      : 0;
+  const slippageAndHoldDragR = Math.min(0.12, estimatedBarsHeld * 0.004) + financingDragR;
+  const remainingCostR = Number((spreadDragR + slippageAndHoldDragR).toFixed(3));
 
   const expectedValueHoldR = Number(
     (
-      probTargetHit * remainingUpsideR -
+      probTargetHit * remainingTargetR -
       probStopHit * downsideRiskR -
-      spreadDragR -
-      holdingDragR
+      remainingCostR
     ).toFixed(3)
   );
 
-  const bestAlternativeEpic =
-    bestAlternative && bestAlternative.epic !== position.brokerEpic
-      ? bestAlternative.epic
-      : null;
+  // Cost- & feasibility-adjusted competing alternative evaluation
+  const exitSwitchPenaltyR = Number((spreadDragR + 0.06).toFixed(3));
+  const altFeasible =
+    bestAlternative &&
+    bestAlternative.epic !== position.brokerEpic &&
+    bestAlternative.feasibleAfterCosts !== false;
+  const bestAlternativeEpic = altFeasible ? bestAlternative!.epic : null;
+  const rawAltEv = bestAlternativeEpic
+    ? bestAlternative!.netExpectedValueAfterSwitchR ??
+      bestAlternative!.expectedValueR - exitSwitchPenaltyR - (bestAlternative!.correlationPenaltyR ?? 0)
+    : 0;
   const bestAlternativeEvR = bestAlternativeEpic
-    ? Number(bestAlternative!.expectedValueR.toFixed(3))
+    ? Number(Math.max(0, rawAltEv).toFixed(3))
     : 0;
   const opportunityCostR = Number(
     Math.max(0, bestAlternativeEvR - Math.max(0, expectedValueHoldR)).toFixed(3)
@@ -548,19 +752,33 @@ export function evaluateActivePositionDecision(params: {
   let suggestedStopLevel: number | null = position.stopLoss;
   let suggestedCloseFraction = 0;
   let suggestedCloseSize: number | null = null;
-  let rationale = `Structure aligned (${micro.battleVerdict}); holding with EV ${expectedValueHoldR >= 0 ? '+' : ''}${expectedValueHoldR}R.`;
+  let rationale = `Structure aligned (${micro.battleVerdict}); holding at ${unrealizedR >= 0 ? '+' : ''}${unrealizedR}R (MFE +${mfeR}R, heuristic EV ${expectedValueHoldR >= 0 ? '+' : ''}${expectedValueHoldR}R).`;
+
+  const criticalMarginBreach =
+    typeof marginLevelPct === 'number' &&
+    Number.isFinite(marginLevelPct) &&
+    marginLevelPct < Math.max(85, marginWarningThresholdPct * 0.8);
+  const extremeSpreadShock = spreadToAtrPct >= Math.max(55, spec.maxSpreadToAtr * 180);
+  const emergencyTrigger = criticalMarginBreach || (extremeSpreadShock && unrealizedR < 0.25);
 
   const structuralInvalidation =
     regimeOpposing &&
-    (opposingAbsorption || candleBiasAligned <= -0.35) &&
-    expectedValueHoldR < -0.08 &&
-    unrealizedR < 0.25;
+    (opposingAbsorption || candleBiasAligned <= -0.35 || htfOpposing) &&
+    expectedValueHoldR < -0.06 &&
+    unrealizedR < 0.3;
 
-  const takeProfitSignal =
-    unrealizedR >= 0.7 &&
-    (opportunityCostR >= spec.oppCostSwitchThresholdR ||
-      (opposingAbsorption && expectedValueHoldR <= 0.08) ||
-      expectedValueHoldR <= -0.05);
+  const opportunityRotationSignal =
+    bestAlternativeEpic !== null &&
+    (unrealizedR >= 0.55 || (mfeR >= 0.95 && profitGivebackR >= 0.35 && unrealizedR > 0.1)) &&
+    opportunityCostR >= spec.oppCostSwitchThresholdR &&
+    bestAlternativeEvR > expectedValueHoldR + spec.oppCostSwitchThresholdR * 0.9;
+
+  const earlyExitSignal =
+    ((unrealizedR >= 0.65 &&
+      ((opposingAbsorption && expectedValueHoldR <= 0.06) ||
+        expectedValueHoldR <= -0.02 ||
+        (htfOpposing && candleBiasAligned <= -0.25 && expectedValueHoldR <= 0.08))) ||
+      (mfeR >= 1.25 && profitGivebackR >= 0.75 && unrealizedR >= 0.2 && candleBiasAligned <= -0.2));
 
   const partialCloseSignal =
     !partialAlreadyTaken &&
@@ -568,31 +786,56 @@ export function evaluateActivePositionDecision(params: {
     unrealizedR >= 1.15 &&
     (opposingAbsorption || candleBiasAligned < 0.15 || unrealizedR >= targetR * 0.65);
 
-  if (structuralInvalidation) {
-    action = 'EXIT_FLAT';
+  const trailStopSignal =
+    unrealizedR >= spec.minProfitForTrailingR &&
+    trailCalc.tightened &&
+    trailCalc.suggestedStop !== null;
+
+  const protectProfitSignal =
+    (unrealizedR >= 0.65 || (mfeR >= 0.9 && unrealizedR >= 0.35)) &&
+    protectCalc.tightened &&
+    protectCalc.suggestedStop !== null;
+
+  if (emergencyTrigger) {
+    action = 'EMERGENCY_EXIT';
     suggestedCloseFraction = 1.0;
     suggestedCloseSize = position.size;
-    rationale = `Structural invalidation: regime flipped (${reg.regime}) with opposing ${micro.battleVerdict} candle and negative hold EV (${expectedValueHoldR}R).`;
-  } else if (takeProfitSignal) {
-    action = 'TAKE_PROFIT_NOW';
+    rationale = criticalMarginBreach
+      ? `Emergency exit: account margin level ${marginLevelPct?.toFixed(1)}% breached critical floor.`
+      : `Emergency exit: spread-to-ATR spiked to ${spreadToAtrPct}% under adverse exposure.`;
+  } else if (structuralInvalidation) {
+    action = 'STRUCTURAL_EXIT';
     suggestedCloseFraction = 1.0;
     suggestedCloseSize = position.size;
-    rationale =
-      opportunityCostR >= spec.oppCostSwitchThresholdR && bestAlternativeEpic
-        ? `Rotating capital at +${unrealizedR}R: ${bestAlternativeEpic} offers +${bestAlternativeEvR}R vs current hold EV ${expectedValueHoldR}R (opp. cost ${opportunityCostR}R).`
-        : `Locking +${unrealizedR}R profit immediately on ${micro.battleVerdict} momentum stall (hold EV ${expectedValueHoldR}R).`;
+    rationale = `Structural exit: regime flipped (${reg.regime}${htfOpposing ? `, HTF ${higherTfTrend}` : ''}) with ${micro.battleVerdict} and negative heuristic EV (${expectedValueHoldR}R).`;
+  } else if (opportunityRotationSignal) {
+    action = 'OPPORTUNITY_ROTATION';
+    suggestedCloseFraction = 1.0;
+    suggestedCloseSize = position.size;
+    rationale = `Opportunity rotation at +${unrealizedR}R: ${bestAlternativeEpic} offers +${bestAlternativeEvR}R net of switching costs vs current hold EV ${expectedValueHoldR}R (opp. cost ${opportunityCostR}R).`;
+  } else if (earlyExitSignal) {
+    action = 'EARLY_EXIT';
+    suggestedCloseFraction = 1.0;
+    suggestedCloseSize = position.size;
+    rationale = `Early exit at +${unrealizedR}R (MFE +${mfeR}R): locking gain as momentum decelerated (${micro.battleVerdict}, heuristic hold EV ${expectedValueHoldR}R).`;
   } else if (partialCloseSignal) {
     action = 'PARTIAL_CLOSE';
     suggestedCloseFraction = partialQuant.effectiveFraction;
     suggestedCloseSize = partialQuant.closeSize;
     if (trailCalc.tightened && trailCalc.suggestedStop !== null) {
       suggestedStopLevel = trailCalc.suggestedStop;
+    } else if (protectCalc.tightened && protectCalc.suggestedStop !== null) {
+      suggestedStopLevel = protectCalc.suggestedStop;
     }
-    rationale = `Scaling out ${Math.round(partialQuant.effectiveFraction * 100)}% (${partialQuant.closeSize} units) at +${unrealizedR}R while leaving runner protected.`;
-  } else if (unrealizedR >= spec.minProfitForTrailingR && trailCalc.tightened && trailCalc.suggestedStop !== null) {
+    rationale = `Scaling out ${Math.round(partialQuant.effectiveFraction * 100)}% (${partialQuant.closeSize} units) at +${unrealizedR}R while locking protection on runner.`;
+  } else if (trailStopSignal) {
     action = 'TRAIL_STOP';
     suggestedStopLevel = trailCalc.suggestedStop;
     rationale = `Ratcheting ${instrument.assetClass} ATR(${spec.atrTrailMultiplier}x) trailing stop to ${trailCalc.suggestedStop} at +${unrealizedR}R profit.`;
+  } else if (protectProfitSignal) {
+    action = 'PROTECT_PROFIT';
+    suggestedStopLevel = protectCalc.suggestedStop;
+    rationale = `Protecting profit (+${unrealizedR}R / MFE +${mfeR}R): moving SL to ${protectCalc.suggestedStop} above/beyond entry cost buffer.`;
   }
 
   return {
@@ -607,8 +850,22 @@ export function evaluateActivePositionDecision(params: {
     executed: false,
     probTargetHit,
     probStopHit,
+    estimateBasis: 'HEURISTIC_ESTIMATE',
+    calibrationNote:
+      'P(TP)/P(SL) and EV_hold are uncalibrated heuristic microstructure estimates, not empirically calibrated probabilities.',
     unrealizedR,
+    mfeR,
+    maeR,
+    remainingTargetR,
+    downsideRiskR,
+    remainingCostR,
+    realizedPartialPnl: Number((position.realizedPartialPnl ?? 0).toFixed(2)),
+    marginUsed: position.marginUsed,
     holdingBars: estimatedBarsHeld,
+    timeInPositionMinutes,
+    spreadToAtrPct,
+    higherTfTrend,
+    regime: reg.regime,
     expectedValueHoldR,
     bestAlternativeEpic,
     bestAlternativeEvR,

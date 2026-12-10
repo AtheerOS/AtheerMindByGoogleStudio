@@ -1,14 +1,18 @@
 import crypto from 'crypto';
 import {
+  computeProfitProtectStop,
   evaluateActivePositionDecision,
   runAtieAnalysis,
+  type CompetingAlternativeInput,
 } from './atieEngine.ts';
+import { appendDossierSupervisionEvent } from './doubleEntryLedger.ts';
 import type { MarketFeedStore } from './marketFeed.ts';
 import type { RiskAndOmsEngine } from './riskAndOms.ts';
 import type { StateStore } from './store.ts';
 import type {
   ActiveTradeAction,
   ActiveTradeDecision,
+  BrokerAccount,
   BrokerEnvironment,
   Candle,
   CandleResolution,
@@ -46,6 +50,13 @@ function computeBaselineAtr(candles: Candle[] | null | undefined, period = 14): 
   const earlier = sorted.slice(Math.max(0, sorted.length - period * 3), sorted.length - period);
   return computeRecentAtr(earlier, period);
 }
+
+const EXIT_ACTIONS = new Set<ActiveTradeAction>([
+  'EARLY_EXIT',
+  'STRUCTURAL_EXIT',
+  'OPPORTUNITY_ROTATION',
+  'EMERGENCY_EXIT',
+]);
 
 /**
  * Continuous Active Position Supervision & Adaptive AI Active Trade Management Engine.
@@ -107,6 +118,13 @@ export class PositionSupervisionEngine {
       return;
     }
     this.lastEventDedupeMs.set(dedupeKey, now);
+    if (ev.executed) {
+      appendDossierSupervisionEvent(this.store.state, {
+        positionId: ev.positionId,
+        action: ev.action,
+        detail: `${ev.rationale} (R=${ev.currentRMultiple})`,
+      });
+    }
 
     if (!this.store.state.positionSupervisionEvents) {
       this.store.state.positionSupervisionEvents = [];
@@ -137,31 +155,96 @@ export class PositionSupervisionEngine {
     );
   }
 
+  private getHigherTfCandlesForPosition(
+    environment: BrokerEnvironment,
+    brokerEpic: string,
+    baseResolution: CandleResolution
+  ): Candle[] | undefined {
+    const higherMap: Partial<Record<CandleResolution, CandleResolution>> = {
+      MINUTE: 'MINUTE_15',
+      MINUTE_5: 'MINUTE_15',
+      MINUTE_15: 'HOUR',
+      HOUR: 'HOUR_4',
+      HOUR_4: 'DAY',
+    };
+    const htfRes = higherMap[baseResolution];
+    if (!htfRes) return undefined;
+    const candles =
+      this.marketFeed.getCandles(environment, brokerEpic, htfRes, 300_000) ??
+      (environment === 'PAPER'
+        ? this.marketFeed.getCandles('DEMO', brokerEpic, htfRes, 300_000)
+        : null);
+    return candles && candles.length > 0 ? candles : undefined;
+  }
+
+  private resolveAccountForPosition(pos: Position): BrokerAccount | undefined {
+    const envAccount = this.store.state.accounts.find((a) => a.environment === pos.environment);
+    const matchingSub = envAccount?.subAccounts?.find((sa) => sa.accountId === pos.accountId);
+    if (envAccount && envAccount.accountId === pos.accountId) return envAccount;
+    if (envAccount && matchingSub) {
+      return {
+        ...envAccount,
+        accountId: matchingSub.accountId,
+        accountName: matchingSub.accountName,
+        currency: matchingSub.currency,
+        balance: matchingSub.balance,
+        equity:
+          matchingSub.equity ?? Number((matchingSub.balance + matchingSub.profitLoss).toFixed(2)),
+        availableMargin: matchingSub.available,
+        usedMargin:
+          matchingSub.usedMargin ??
+          Math.max(
+            0,
+            Number(
+              (matchingSub.balance + matchingSub.profitLoss - matchingSub.available).toFixed(2)
+            )
+          ),
+      };
+    }
+    return envAccount;
+  }
+
+  private resolveMarginContext(pos: Position): {
+    marginLevelPct: number | null;
+    marginWarningThresholdPct: number;
+  } {
+    const acc = this.resolveAccountForPosition(pos);
+    const marginLevelPct =
+      acc && acc.usedMargin > 0 && acc.equity > 0 ? (acc.equity / acc.usedMargin) * 100 : null;
+    const marginWarningThresholdPct = this.store.state.leverageMargin?.marginCallWarningPct ?? 120;
+    return { marginLevelPct, marginWarningThresholdPct };
+  }
+
   private findBestCompetingAlternative(
     environment: BrokerEnvironment,
     excludeEpics: Set<string>
-  ): { epic: string; expectedValueR: number } | null {
+  ): CompetingAlternativeInput | null {
     const state = this.store.state;
     const cfg = state.atieConfig;
     const feedEnv = environment === 'LIVE' ? 'LIVE' : 'DEMO';
     const account = state.accounts.find((a) => a.environment === environment);
     const resolution = cfg?.resolution ?? 'MINUTE_15';
     const allQuotes = this.marketFeed.getAllQuotes(environment);
+    const openPositions = state.positions.filter(
+      (p) => p.environment === environment && p.status === 'OPEN'
+    );
+    const openAssetClasses = new Set(
+      openPositions
+        .map((p) => state.instruments.find((i) => i.brokerEpic === p.brokerEpic)?.assetClass)
+        .filter(Boolean)
+    );
 
+    const allowedUniverse = cfg?.automatedEpicsByEnv?.[environment] ?? [];
     const candidateEpics = Array.from(
-      new Set([
-        ...(cfg?.monitoredEpics ?? []),
-        ...state.instruments.filter((i) => i.inWatchlist).map((i) => i.brokerEpic),
-        'GOLD',
-        'BTCUSD',
-        'EURUSD',
-        'US500',
-        'OIL_CRUDE',
-      ])
+      new Set(allowedUniverse.map((ep) => String(ep).trim().toUpperCase()).filter(Boolean))
     ).filter((ep) => !excludeEpics.has(ep));
 
-    let best: { epic: string; expectedValueR: number } | null = null;
-    for (const epic of candidateEpics.slice(0, 8)) {
+    if (candidateEpics.length === 0) {
+      return null;
+    }
+
+    let best: CompetingAlternativeInput | null = null;
+    for (const epic of candidateEpics) {
       const inst = state.instruments.find((i) => i.brokerEpic === epic);
       const quote = this.marketFeed.getQuote(environment, epic);
       if (!inst || !quote || quote.quality !== 'VALID' || inst.marketStatus !== 'TRADEABLE') {
@@ -187,10 +270,26 @@ export class PositionSupervisionEngine {
         analysis.proposal &&
         analysis.proposal.expectedValueNetCostR > 0
       ) {
-        if (!best || analysis.proposal.expectedValueNetCostR > best.expectedValueR) {
+        const estMargin =
+          (analysis.proposal.suggestedSize *
+            analysis.proposal.entryPrice *
+            (inst.spec.contractSize || 1)) /
+          Math.max(1, inst.spec.leverageMax || 20);
+        const feasibleAfterCosts =
+          analysis.proposal.suggestedSize >= inst.spec.minDealSize &&
+          (!account || account.availableMargin >= estMargin);
+        const correlationPenaltyR = openAssetClasses.has(inst.assetClass) ? 0.08 : 0;
+        const netExpectedValueAfterSwitchR = Number(
+          Math.max(0, analysis.proposal.expectedValueNetCostR - correlationPenaltyR).toFixed(3)
+        );
+        if (!feasibleAfterCosts) continue;
+        if (!best || netExpectedValueAfterSwitchR > (best.netExpectedValueAfterSwitchR ?? best.expectedValueR)) {
           best = {
             epic,
             expectedValueR: analysis.proposal.expectedValueNetCostR,
+            netExpectedValueAfterSwitchR,
+            feasibleAfterCosts,
+            correlationPenaltyR,
           };
         }
       }
@@ -297,6 +396,12 @@ export class PositionSupervisionEngine {
     const pos = this.store.state.positions.find((p) => p.positionId === positionId);
     if (!pos) throw new Error('Position not found');
     if (pos.status !== 'OPEN') throw new Error('Position is already closed');
+    if (
+      pos.reconciliationStatus === 'RECONCILIATION_REQUIRED' ||
+      pos.reconciliationStatus === 'CLOSE_PENDING'
+    ) {
+      throw new Error(`Position ${pos.dealId} is already awaiting broker close reconciliation`);
+    }
 
     const inst = this.store.state.instruments.find(
       (i) => i.instrumentId === pos.instrumentId || i.brokerEpic === pos.brokerEpic
@@ -309,6 +414,8 @@ export class PositionSupervisionEngine {
       'MINUTE_15';
     const quote = this.marketFeed.getQuote(pos.environment, pos.brokerEpic);
     const candles = this.getCandlesForPosition(pos.environment, pos.brokerEpic, resolution) ?? [];
+    const higherTfCandles = this.getHigherTfCandlesForPosition(pos.environment, pos.brokerEpic, resolution);
+    const { marginLevelPct, marginWarningThresholdPct } = this.resolveMarginContext(pos);
     const openEpics = new Set(
       this.store.state.positions
         .filter((p) => p.environment === pos.environment && p.status === 'OPEN')
@@ -316,15 +423,18 @@ export class PositionSupervisionEngine {
     );
     const bestAlt = this.findBestCompetingAlternative(pos.environment, openEpics);
 
-    const decision =
+    const decision: ActiveTradeDecision =
       candles.length >= 20
         ? evaluateActivePositionDecision({
             position: pos,
             instrument: inst,
             quote,
             candles,
+            higherTfCandles,
             bestAlternative: bestAlt,
             partialAlreadyTaken: false,
+            marginLevelPct,
+            marginWarningThresholdPct,
           })
         : {
             decisionId: `atd-${crypto.randomBytes(4).toString('hex')}`,
@@ -338,8 +448,21 @@ export class PositionSupervisionEngine {
             executed: false,
             probTargetHit: 0.5,
             probStopHit: 0.35,
+            estimateBasis: 'HEURISTIC_ESTIMATE',
+            calibrationNote:
+              'P(TP)/P(SL) and EV_hold are uncalibrated heuristic microstructure estimates, not empirically calibrated probabilities.',
             unrealizedR: 0,
+            mfeR: pos.mfeR ?? 0,
+            maeR: pos.maeR ?? 0,
+            remainingTargetR: 1.5,
+            downsideRiskR: 1.0,
+            remainingCostR: 0.05,
+            realizedPartialPnl: pos.realizedPartialPnl ?? 0,
+            marginUsed: pos.marginUsed,
             holdingBars: 1,
+            timeInPositionMinutes: 1,
+            spreadToAtrPct: 0,
+            higherTfTrend: 'UNAVAILABLE',
             expectedValueHoldR: 0,
             bestAlternativeEpic: bestAlt?.epic ?? null,
             bestAlternativeEvR: bestAlt?.expectedValueR ?? 0,
@@ -353,21 +476,59 @@ export class PositionSupervisionEngine {
           };
 
     let updatedPos = pos;
-    if (requestedAction === 'TRAIL_STOP') {
-      const targetSl = decision.suggestedStopLevel;
-      if (targetSl === null) {
-        throw new Error('No tighter ATR trailing stop improvement is available right now');
+    let executed = false;
+    let noteSuffix = ` · Executed (${requestedAction})`;
+
+    if (requestedAction === 'TRAIL_STOP' || requestedAction === 'PROTECT_PROFIT') {
+      let targetSl = decision.suggestedStopLevel;
+      if (targetSl === null || targetSl === pos.stopLoss) {
+        const markPrice =
+          pos.direction === 'BUY' ? quote?.bid ?? pos.currentBid : quote?.ask ?? pos.currentAsk;
+        const spread = quote?.spread ?? Math.max(0, pos.currentAsk - pos.currentBid);
+        const riskUnit =
+          pos.stopLoss !== null
+            ? Math.abs(pos.entryPrice - pos.stopLoss)
+            : Math.max(spread * 3, pos.entryPrice * 0.005);
+        const unrealizedR =
+          riskUnit > 0
+            ? (pos.direction === 'BUY' ? markPrice - pos.entryPrice : pos.entryPrice - markPrice) /
+              riskUnit
+            : 0;
+        const protectCalc = computeProfitProtectStop({
+          direction: pos.direction,
+          entryPrice: pos.entryPrice,
+          markPrice,
+          spread,
+          unrealizedR,
+          riskUnit,
+          currentStopLoss: pos.stopLoss,
+          tickSize: inst.spec.tickSize,
+          minStopDistancePct: inst.spec.minStopDistancePct,
+        });
+        if (protectCalc.tightened && protectCalc.suggestedStop !== null) {
+          targetSl = protectCalc.suggestedStop;
+        }
+      }
+      if (targetSl === null || targetSl === pos.stopLoss) {
+        throw new Error(
+          requestedAction === 'PROTECT_PROFIT'
+            ? 'Position is not yet sufficiently in profit to tighten stop-loss safely'
+            : 'No tighter ATR trailing stop improvement is available right now'
+        );
       }
       updatedPos = await this.riskEngine.amendPosition(
         pos.positionId,
         targetSl,
         pos.takeProfit,
-        actor
+        actor,
+        { preventLoosening: true }
       );
+      executed = true;
     } else if (requestedAction === 'PARTIAL_CLOSE') {
-      const fraction = decision.suggestedCloseFraction > 0 && decision.suggestedCloseFraction < 1
-        ? decision.suggestedCloseFraction
-        : 0.5;
+      const fraction =
+        decision.suggestedCloseFraction > 0 && decision.suggestedCloseFraction < 1
+          ? decision.suggestedCloseFraction
+          : 0.5;
       const res = await this.riskEngine.partialClosePosition(
         pos.positionId,
         { closeFraction: fraction, allowFullFallback: false },
@@ -380,19 +541,43 @@ export class PositionSupervisionEngine {
         decision.suggestedStopLevel !== null &&
         decision.suggestedStopLevel !== updatedPos.stopLoss
       ) {
-        await this.riskEngine
-          .amendPosition(pos.positionId, decision.suggestedStopLevel, updatedPos.takeProfit, actor)
-          .catch(() => {});
+        updatedPos = await this.riskEngine
+          .amendPosition(
+            pos.positionId,
+            decision.suggestedStopLevel,
+            updatedPos.takeProfit,
+            actor,
+            { preventLoosening: true }
+          )
+          .catch(() => updatedPos);
+      }
+      executed = res.position.reconciliationStatus !== 'RECONCILIATION_REQUIRED';
+      if (!executed) {
+        noteSuffix = ' · Partial close dispatched; awaiting broker confirmation reconciliation';
       }
     } else {
       updatedPos = await this.riskEngine.closePosition(pos.positionId, actor);
+      executed = updatedPos.status === 'CLOSED';
+      if (!executed) {
+        noteSuffix = ' · Close dispatched; awaiting broker confirmation reconciliation';
+      }
+    }
+
+    if (executed) {
+      updatedPos.lastManagedAt = decision.evaluatedAt;
+      updatedPos.lastManagementAction = requestedAction;
+      appendDossierSupervisionEvent(this.store.state, {
+        positionId: updatedPos.positionId,
+        action: requestedAction,
+        detail: `${decision.rationale}${noteSuffix}`,
+      });
     }
 
     const executedDecision: ActiveTradeDecision = {
       ...decision,
       action: requestedAction,
-      executed: true,
-      rationale: `${decision.rationale} · Executed (${requestedAction})`,
+      executed,
+      rationale: `${decision.rationale}${noteSuffix}`,
     };
     this.upsertActiveDecision(executedDecision);
     this.store.save();
@@ -410,7 +595,7 @@ export class PositionSupervisionEngine {
 
   private async evaluateActiveForPosition(
     pos: Position,
-    bestAlt: { epic: string; expectedValueR: number } | null,
+    bestAlt: CompetingAlternativeInput | null,
     _manualTrigger: boolean
   ): Promise<ActiveTradeDecision | null> {
     if (this.inFlightPositions.has(pos.positionId)) return null;
@@ -432,6 +617,13 @@ export class PositionSupervisionEngine {
       const candles = this.getCandlesForPosition(pos.environment, pos.brokerEpic, resolution);
       if (!candles || candles.length < 20) return null;
 
+      const higherTfCandles = this.getHigherTfCandlesForPosition(
+        pos.environment,
+        pos.brokerEpic,
+        resolution
+      );
+      const { marginLevelPct, marginWarningThresholdPct } = this.resolveMarginContext(pos);
+
       const lastPartialMs = this.lastPartialCloseAtMs.get(pos.positionId) ?? 0;
       const partialCooldownActive = Date.now() - lastPartialMs < 10 * 60_000;
 
@@ -440,11 +632,20 @@ export class PositionSupervisionEngine {
         instrument: inst,
         quote,
         candles,
+        higherTfCandles,
         bestAlternative: bestAlt,
         partialAlreadyTaken: partialCooldownActive,
+        marginLevelPct,
+        marginWarningThresholdPct,
       });
 
+      const pendingReconciliation =
+        pos.reconciliationStatus === 'RECONCILIATION_REQUIRED' ||
+        pos.reconciliationStatus === 'CLOSE_PENDING' ||
+        pos.reconciliationStatus === 'PARTIAL_CLOSE_PENDING';
+
       const canAutoExecute =
+        !pendingReconciliation &&
         activeMgmtOn &&
         cfg.autoAdjustProtection &&
         quote?.quality === 'VALID' &&
@@ -453,12 +654,16 @@ export class PositionSupervisionEngine {
       let executed = false;
       if (canAutoExecute && decision.action !== 'HOLD') {
         try {
-          if (decision.action === 'TRAIL_STOP' && decision.suggestedStopLevel !== null) {
+          if (
+            (decision.action === 'TRAIL_STOP' || decision.action === 'PROTECT_PROFIT') &&
+            decision.suggestedStopLevel !== null
+          ) {
             await this.riskEngine.amendPosition(
               pos.positionId,
               decision.suggestedStopLevel,
               pos.takeProfit,
-              'ATHEER Active AI Manager'
+              'ATHEER Active AI Manager',
+              { preventLoosening: true }
             );
             executed = true;
             this.pushEvent({
@@ -468,12 +673,12 @@ export class PositionSupervisionEngine {
               positionId: pos.positionId,
               dealId: pos.dealId,
               brokerEpic: pos.brokerEpic,
-              action: 'TRAIL_STOP_LOSS',
+              action: decision.action === 'PROTECT_PROFIT' ? 'PROTECT_PROFIT' : 'TRAIL_STOP_LOSS',
               executed: true,
               previousStopLoss: pos.stopLoss,
               newStopLoss: decision.suggestedStopLevel,
               currentRMultiple: decision.unrealizedR,
-              spreadToAtrPct: 0,
+              spreadToAtrPct: decision.spreadToAtrPct ?? 0,
               volatilityRatio: 1,
               rationale: decision.rationale,
             });
@@ -487,15 +692,18 @@ export class PositionSupervisionEngine {
               { closeFraction: decision.suggestedCloseFraction, allowFullFallback: false },
               'ATHEER Active AI Manager'
             );
-            executed = true;
-            this.lastPartialCloseAtMs.set(pos.positionId, Date.now());
-            if (!partialRes.closedFull && decision.suggestedStopLevel !== null) {
+            executed = partialRes.position.reconciliationStatus !== 'RECONCILIATION_REQUIRED';
+            if (executed) {
+              this.lastPartialCloseAtMs.set(pos.positionId, Date.now());
+            }
+            if (!partialRes.closedFull && executed && decision.suggestedStopLevel !== null) {
               await this.riskEngine
                 .amendPosition(
                   pos.positionId,
                   decision.suggestedStopLevel,
                   partialRes.position.takeProfit,
-                  'ATHEER Active AI Manager'
+                  'ATHEER Active AI Manager',
+                  { preventLoosening: true }
                 )
                 .catch(() => {});
             }
@@ -507,23 +715,23 @@ export class PositionSupervisionEngine {
               dealId: pos.dealId,
               brokerEpic: pos.brokerEpic,
               action: 'PARTIAL_CLOSE',
-              executed: true,
+              executed,
               previousStopLoss: pos.stopLoss,
               newStopLoss: decision.suggestedStopLevel,
               currentRMultiple: decision.unrealizedR,
-              spreadToAtrPct: 0,
+              spreadToAtrPct: decision.spreadToAtrPct ?? 0,
               volatilityRatio: 1,
               rationale: decision.rationale,
             });
-          } else if (
-            decision.action === 'TAKE_PROFIT_NOW' ||
-            decision.action === 'EXIT_FLAT'
-          ) {
-            await this.riskEngine.closePosition(
+          } else if (EXIT_ACTIONS.has(decision.action)) {
+            const closedPos = await this.riskEngine.closePosition(
               pos.positionId,
               'ATHEER Active AI Manager'
             );
-            executed = true;
+            executed = closedPos.status === 'CLOSED';
+            if (!executed) {
+              decision.rationale += ' (Awaiting broker close confirmation reconciliation)';
+            }
             this.pushEvent({
               eventId: `sup-${crypto.randomBytes(4).toString('hex')}`,
               timestamp: decision.evaluatedAt,
@@ -531,18 +739,28 @@ export class PositionSupervisionEngine {
               positionId: pos.positionId,
               dealId: pos.dealId,
               brokerEpic: pos.brokerEpic,
-              action: decision.action,
-              executed: true,
+              action: decision.action as Exclude<ActiveTradeAction, 'TRAIL_STOP' | 'HOLD'>,
+              executed,
               previousStopLoss: pos.stopLoss,
               newStopLoss: pos.stopLoss,
               currentRMultiple: decision.unrealizedR,
-              spreadToAtrPct: 0,
+              spreadToAtrPct: decision.spreadToAtrPct ?? 0,
               volatilityRatio: 1,
               rationale: decision.rationale,
             });
           }
         } catch (err) {
           decision.rationale += ` (Execution deferred: ${err instanceof Error ? err.message : 'unavailable'})`;
+        }
+      } else if (pendingReconciliation) {
+        decision.rationale = `Awaiting broker reconciliation (${pos.reconciliationStatus}); duplicate automated orders paused. ${decision.rationale}`;
+      }
+
+      if (executed) {
+        const livePos = this.store.state.positions.find((p) => p.positionId === pos.positionId);
+        if (livePos) {
+          livePos.lastManagedAt = decision.evaluatedAt;
+          livePos.lastManagementAction = decision.action;
         }
       }
 
@@ -557,7 +775,7 @@ export class PositionSupervisionEngine {
   private async evaluateSinglePosition(
     pos: Position,
     manualTrigger: boolean,
-    bestAlt: { epic: string; expectedValueR: number } | null
+    bestAlt: CompetingAlternativeInput | null
   ): Promise<PositionSupervisionEvent | null> {
     if (this.inFlightPositions.has(pos.positionId)) return null;
     this.inFlightPositions.add(pos.positionId);
@@ -568,25 +786,7 @@ export class PositionSupervisionEngine {
       const nowIso = new Date().toISOString();
       const inst = state.instruments.find((i) => i.brokerEpic === pos.brokerEpic);
       const quote = this.marketFeed.getQuote(pos.environment, pos.brokerEpic);
-      const envAccount = state.accounts.find((a) => a.environment === pos.environment);
-      const matchingSub = envAccount?.subAccounts?.find((sa) => sa.accountId === pos.accountId);
-      const account =
-        envAccount && envAccount.accountId === pos.accountId
-          ? envAccount
-          : envAccount && matchingSub
-          ? {
-              ...envAccount,
-              accountId: matchingSub.accountId,
-              accountName: matchingSub.accountName,
-              currency: matchingSub.currency,
-              balance: matchingSub.balance,
-              equity: matchingSub.equity ?? Number((matchingSub.balance + matchingSub.profitLoss).toFixed(2)),
-              availableMargin: matchingSub.available,
-              usedMargin:
-                matchingSub.usedMargin ??
-                Math.max(0, Number((matchingSub.balance + matchingSub.profitLoss - matchingSub.available).toFixed(2))),
-            }
-          : envAccount;
+      const account = this.resolveAccountForPosition(pos);
       const policy = state.riskPolicy[pos.environment];
 
       const markPrice =
@@ -597,6 +797,11 @@ export class PositionSupervisionEngine {
       const resolution =
         state.strategies.find((s) => s.strategyId === pos.strategyId)?.resolution ?? 'MINUTE_15';
       const candles = this.getCandlesForPosition(pos.environment, pos.brokerEpic, resolution);
+      const higherTfCandles = this.getHigherTfCandlesForPosition(
+        pos.environment,
+        pos.brokerEpic,
+        resolution
+      );
       const recentAtr = computeRecentAtr(candles, 14);
       const baselineAtr = computeBaselineAtr(candles, 14);
       const volatilityRatio =
@@ -615,6 +820,35 @@ export class PositionSupervisionEngine {
         pos.direction === 'BUY' ? markPrice - pos.entryPrice : pos.entryPrice - markPrice;
       const currentRMultiple =
         stopRiskDist > 0 ? Number((directionalProfit / stopRiskDist).toFixed(2)) : 0;
+
+      const pendingReconciliation =
+        pos.reconciliationStatus === 'RECONCILIATION_REQUIRED' ||
+        pos.reconciliationStatus === 'CLOSE_PENDING' ||
+        pos.reconciliationStatus === 'PARTIAL_CLOSE_PENDING';
+
+      if (pendingReconciliation) {
+        if (manualTrigger) {
+          const ev: PositionSupervisionEvent = {
+            eventId: `sup-${crypto.randomBytes(4).toString('hex')}`,
+            timestamp: nowIso,
+            environment: pos.environment,
+            positionId: pos.positionId,
+            dealId: pos.dealId,
+            brokerEpic: pos.brokerEpic,
+            action: 'HOLD',
+            executed: false,
+            previousStopLoss: pos.stopLoss,
+            newStopLoss: pos.stopLoss,
+            currentRMultiple,
+            spreadToAtrPct,
+            volatilityRatio,
+            rationale: `Position awaiting broker reconciliation (${pos.reconciliationStatus}); duplicate close/amend actions suppressed`,
+          };
+          this.pushEvent(ev);
+          return ev;
+        }
+        return null;
+      }
 
       const quoteAgeMs = quote ? Date.now() - Date.parse(quote.ingestedAt) : Infinity;
 
@@ -640,35 +874,40 @@ export class PositionSupervisionEngine {
         return ev;
       }
 
-      // Priority 2: Margin Pressure Check
-      if (account && account.equity > 0) {
-        const marginLevelPct =
-          account.usedMargin > 0 ? (account.equity / account.usedMargin) * 100 : 999;
-        const marginWarningThreshold = state.leverageMargin?.marginCallWarningPct ?? 120;
-        if (marginLevelPct < marginWarningThreshold) {
-          const ev: PositionSupervisionEvent = {
-            eventId: `sup-${crypto.randomBytes(4).toString('hex')}`,
-            timestamp: nowIso,
-            environment: pos.environment,
-            positionId: pos.positionId,
-            dealId: pos.dealId,
-            brokerEpic: pos.brokerEpic,
-            action: 'ALERT_MARGIN_PRESSURE',
-            executed: false,
-            previousStopLoss: pos.stopLoss,
-            newStopLoss: pos.stopLoss,
-            currentRMultiple,
-            spreadToAtrPct,
-            volatilityRatio,
-            rationale: `Margin level ${marginLevelPct.toFixed(1)}% below warning threshold ${marginWarningThreshold}%`,
-          };
-          this.pushEvent(ev);
-          return ev;
-        }
+      // Priority 2: Margin Pressure Check (mild warning returns alert; critical breach escalates to EMERGENCY_EXIT)
+      const marginLevelPct =
+        account && account.equity > 0 && account.usedMargin > 0
+          ? (account.equity / account.usedMargin) * 100
+          : null;
+      const marginWarningThreshold = state.leverageMargin?.marginCallWarningPct ?? 120;
+      const criticalMarginThreshold = Math.max(85, marginWarningThreshold * 0.8);
+      const isCriticalMarginBreach =
+        marginLevelPct !== null && marginLevelPct < criticalMarginThreshold;
+
+      if (marginLevelPct !== null && marginLevelPct < marginWarningThreshold && !isCriticalMarginBreach) {
+        const ev: PositionSupervisionEvent = {
+          eventId: `sup-${crypto.randomBytes(4).toString('hex')}`,
+          timestamp: nowIso,
+          environment: pos.environment,
+          positionId: pos.positionId,
+          dealId: pos.dealId,
+          brokerEpic: pos.brokerEpic,
+          action: 'ALERT_MARGIN_PRESSURE',
+          executed: false,
+          previousStopLoss: pos.stopLoss,
+          newStopLoss: pos.stopLoss,
+          currentRMultiple,
+          spreadToAtrPct,
+          volatilityRatio,
+          rationale: `Margin level ${marginLevelPct.toFixed(1)}% below warning threshold ${marginWarningThreshold}%`,
+        };
+        this.pushEvent(ev);
+        return ev;
       }
 
-      // Priority 3: Spread Expansion / Volatility Spike Alerts
-      if (spreadToAtrPct > cfg.maxSpreadToAtrWarningPct) {
+      // Priority 3: Spread Expansion / Volatility Spike Alerts (unless emergency margin/spread close applies)
+      const activeMgmtOn = state.atieConfig?.activeTradeManagementEnabled !== false;
+      if (!isCriticalMarginBreach && spreadToAtrPct > cfg.maxSpreadToAtrWarningPct && spreadToAtrPct < 55) {
         const ev: PositionSupervisionEvent = {
           eventId: `sup-${crypto.randomBytes(4).toString('hex')}`,
           timestamp: nowIso,
@@ -689,7 +928,7 @@ export class PositionSupervisionEngine {
         return ev;
       }
 
-      if (volatilityRatio >= cfg.volatilitySpikeMultiplier) {
+      if (!isCriticalMarginBreach && volatilityRatio >= cfg.volatilitySpikeMultiplier) {
         const ev: PositionSupervisionEvent = {
           eventId: `sup-${crypto.randomBytes(4).toString('hex')}`,
           timestamp: nowIso,
@@ -711,7 +950,7 @@ export class PositionSupervisionEngine {
       }
 
       // Priority 4: Strategy Drift Warning
-      if (pos.strategyId) {
+      if (!isCriticalMarginBreach && pos.strategyId) {
         const recentCmds = state.orders
           .filter((o) => o.strategyId === pos.strategyId && o.state === 'REJECTED')
           .slice(0, 5);
@@ -738,7 +977,6 @@ export class PositionSupervisionEngine {
       }
 
       // Priority 5: Adaptive Candlestick Microstructure & EV Decision when >=20 bars available
-      const activeMgmtOn = state.atieConfig?.activeTradeManagementEnabled !== false;
       if (inst && candles && candles.length >= 20) {
         const lastPartialMs = this.lastPartialCloseAtMs.get(pos.positionId) ?? 0;
         const partialCooldownActive = Date.now() - lastPartialMs < 10 * 60_000;
@@ -747,19 +985,26 @@ export class PositionSupervisionEngine {
           instrument: inst,
           quote,
           candles,
+          higherTfCandles,
           bestAlternative: bestAlt,
           partialAlreadyTaken: partialCooldownActive,
+          marginLevelPct,
+          marginWarningThresholdPct: marginWarningThreshold,
         });
 
         let executed = false;
         if (activeMgmtOn && cfg.autoAdjustProtection && decision.action !== 'HOLD') {
           try {
-            if (decision.action === 'TRAIL_STOP' && decision.suggestedStopLevel !== null) {
+            if (
+              (decision.action === 'TRAIL_STOP' || decision.action === 'PROTECT_PROFIT') &&
+              decision.suggestedStopLevel !== null
+            ) {
               await this.riskEngine.amendPosition(
                 pos.positionId,
                 decision.suggestedStopLevel,
                 pos.takeProfit,
-                'ATHEER Active AI Manager'
+                'ATHEER Active AI Manager',
+                { preventLoosening: true }
               );
               executed = true;
             } else if (
@@ -772,32 +1017,44 @@ export class PositionSupervisionEngine {
                 { closeFraction: decision.suggestedCloseFraction, allowFullFallback: false },
                 'ATHEER Active AI Manager'
               );
-              executed = true;
-              this.lastPartialCloseAtMs.set(pos.positionId, Date.now());
-              if (!pRes.closedFull && decision.suggestedStopLevel !== null) {
+              executed = pRes.position.reconciliationStatus !== 'RECONCILIATION_REQUIRED';
+              if (executed) {
+                this.lastPartialCloseAtMs.set(pos.positionId, Date.now());
+              }
+              if (!pRes.closedFull && executed && decision.suggestedStopLevel !== null) {
                 await this.riskEngine
                   .amendPosition(
                     pos.positionId,
                     decision.suggestedStopLevel,
                     pRes.position.takeProfit,
-                    'ATHEER Active AI Manager'
+                    'ATHEER Active AI Manager',
+                    { preventLoosening: true }
                   )
                   .catch(() => {});
               }
-            } else if (
-              decision.action === 'TAKE_PROFIT_NOW' ||
-              decision.action === 'EXIT_FLAT'
-            ) {
-              await this.riskEngine.closePosition(
+            } else if (EXIT_ACTIONS.has(decision.action)) {
+              const closedPos = await this.riskEngine.closePosition(
                 pos.positionId,
                 'ATHEER Active AI Manager'
               );
-              executed = true;
+              executed = closedPos.status === 'CLOSED';
+              if (!executed) {
+                decision.rationale += ' (Awaiting broker close confirmation reconciliation)';
+              }
             }
           } catch (err) {
             decision.rationale += ` (Deferred: ${err instanceof Error ? err.message : 'unavailable'})`;
           }
         }
+
+        if (executed) {
+          const livePos = this.store.state.positions.find((p) => p.positionId === pos.positionId);
+          if (livePos) {
+            livePos.lastManagedAt = decision.evaluatedAt;
+            livePos.lastManagementAction = decision.action;
+          }
+        }
+
         decision.executed = executed;
         this.upsertActiveDecision(decision);
 
@@ -805,7 +1062,7 @@ export class PositionSupervisionEngine {
           const mappedAction: PositionSupervisionEvent['action'] =
             decision.action === 'TRAIL_STOP'
               ? 'TRAIL_STOP_LOSS'
-              : decision.action;
+              : (decision.action as Exclude<ActiveTradeAction, 'TRAIL_STOP'>);
           const ev: PositionSupervisionEvent = {
             eventId: `sup-${crypto.randomBytes(4).toString('hex')}`,
             timestamp: nowIso,
@@ -880,7 +1137,8 @@ export class PositionSupervisionEngine {
               pos.positionId,
               candidateSl,
               pos.takeProfit,
-              'ATHEER Position Supervision'
+              'ATHEER Position Supervision',
+              { preventLoosening: true }
             );
             executed = true;
           } catch (err) {

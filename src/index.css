@@ -1,7 +1,61 @@
 @import "tailwindcss";
 @custom-variant dark (&:where(.dark, .dark *));
 
+/* Self-Hosted Local WOFF2 Font Declarations (font-display: block prevents FOUT & late layout shift) */
+@font-face {
+  font-family: "Plus Jakarta Sans";
+  font-style: normal;
+  font-display: block;
+  font-weight: 200 800;
+  src: url("/fonts/plus-jakarta-sans-latin-wght-normal.woff2") format("woff2-variations");
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+
+@font-face {
+  font-family: "JetBrains Mono";
+  font-style: normal;
+  font-display: block;
+  font-weight: 100 800;
+  src: url("/fonts/jetbrains-mono-latin-wght-normal.woff2") format("woff2-variations");
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+
+@font-face {
+  font-family: "DM Sans";
+  font-style: normal;
+  font-display: block;
+  font-weight: 400;
+  src: url("/fonts/dm-sans-latin-400-normal.woff2") format("woff2");
+}
+
+@font-face {
+  font-family: "DM Sans";
+  font-style: normal;
+  font-display: block;
+  font-weight: 600;
+  src: url("/fonts/dm-sans-latin-600-normal.woff2") format("woff2");
+}
+
+@font-face {
+  font-family: "IBM Plex Mono";
+  font-style: normal;
+  font-display: block;
+  font-weight: 400;
+  src: url("/fonts/ibm-plex-mono-latin-400-normal.woff2") format("woff2");
+}
+
+@font-face {
+  font-family: "IBM Plex Mono";
+  font-style: normal;
+  font-display: block;
+  font-weight: 600;
+  src: url("/fonts/ibm-plex-mono-latin-600-normal.woff2") format("woff2");
+}
+
 :root {
+  --font-sans: "Plus Jakarta Sans", "DM Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  --font-mono: "JetBrains Mono", "IBM Plex Mono", "SFMono-Regular", Menlo, Monaco, Consolas, monospace;
+
   --bg-canvas: #f4f6f9;
   --bg-surface: #ffffff;
   --bg-surface-elevated: #f8fafc;
@@ -14,6 +68,7 @@
   --accent-gold: #c89222;
   --accent-gold-fg: #07090d;
   --accent-teal: #0d9488;
+  --accent-violet: #7c3aed;
   --demo-blue: #2563eb;
   --paper-cyan: #0891b2;
   --live-crimson: #dc2626;
@@ -22,25 +77,26 @@
   --warning: #d97706;
 }
 
-/* Obsidian Dark Institutional Palette */
+/* Obsidian Institutional Dark Palette */
 .dark {
-  --bg-canvas: #07090d;
-  --bg-surface: #0d1117;
-  --bg-surface-elevated: #131922;
-  --bg-input: #0a0e14;
-  --border-subtle: #1e293b;
-  --border-strong: #334155;
-  --text-primary: #f1f5f9;
-  --text-secondary: #94a3b8;
-  --text-muted: #64748b;
-  --accent-gold: #e5b85c;
-  --accent-gold-fg: #07090d;
-  --accent-teal: #1cc8c8;
+  --bg-canvas: #0b0e14;
+  --bg-surface: #131722;
+  --bg-surface-elevated: #181d2b;
+  --bg-input: #0e121a;
+  --border-subtle: #1e2433;
+  --border-strong: #2d364d;
+  --text-primary: #eef2f7;
+  --text-secondary: #98a2b3;
+  --text-muted: #667085;
+  --accent-gold: #3b82f6;
+  --accent-gold-fg: #f8fafc;
+  --accent-teal: #00c896;
+  --accent-violet: #8b5cf6;
   --demo-blue: #3b82f6;
-  --paper-cyan: #22d3ee;
-  --live-crimson: #ef4444;
-  --positive: #10b981;
-  --negative: #ef4444;
+  --paper-cyan: #38bdf8;
+  --live-crimson: #ff4976;
+  --positive: #00c896;
+  --negative: #ff4976;
   --warning: #f59e0b;
 }
 
@@ -51,8 +107,12 @@
     height: 100%;
     background-color: var(--bg-canvas);
     color: var(--text-primary);
-    font-family: "DM Sans", -apple-system, BlinkMacSystemFont, sans-serif;
+    font-family: var(--font-sans);
+    font-variant-numeric: tabular-nums lining-nums;
+    font-feature-settings: "tnum" 1, "lnum" 1;
     -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    text-rendering: optimizeLegibility;
   }
 
   h1,
@@ -60,19 +120,37 @@
   h3,
   h4,
   .font-display {
-    font-family: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, sans-serif;
+    font-family: var(--font-sans);
+    font-variant-numeric: tabular-nums lining-nums;
+    font-feature-settings: "tnum" 1, "lnum" 1;
     letter-spacing: -0.015em;
   }
 
   .font-mono,
   code,
-  pre {
-    font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
-    font-variant-numeric: tabular-nums;
+  pre,
+  kbd {
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums lining-nums;
+    font-feature-settings: "tnum" 1, "lnum" 1, "zero" 0;
+  }
+
+  button,
+  select,
+  input,
+  textarea,
+  table,
+  th,
+  td,
+  header,
+  nav {
+    font-variant-numeric: tabular-nums lining-nums;
+    font-feature-settings: "tnum" 1, "lnum" 1;
   }
 
   .tabular-nums {
-    font-variant-numeric: tabular-nums;
+    font-variant-numeric: tabular-nums lining-nums;
+    font-feature-settings: "tnum" 1, "lnum" 1;
   }
 }
 

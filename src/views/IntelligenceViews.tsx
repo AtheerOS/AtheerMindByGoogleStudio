@@ -1,10 +1,27 @@
 import React, { useEffect, useState } from 'react';
-import { Brain, Play, Plus, RefreshCw, RotateCcw, ShieldAlert, X, Zap } from 'lucide-react';
+import {
+  Brain,
+  FileCode2,
+  Play,
+  Plus,
+  RefreshCw,
+  RotateCcw,
+  ShieldAlert,
+  ShieldCheck,
+  X,
+  Zap,
+} from 'lucide-react';
+import { SkillEditor } from '../components/SkillEditor.tsx';
 import { InfoTip, Tooltip } from '../components/Tooltip.tsx';
 import { useTrading } from '../context/TradingContext.tsx';
 import { saveCloudBacktestSummary } from '../lib/firebase.ts';
 import { api } from '../services/apiClient.ts';
-import type { BacktestResult, CandleResolution, PortfolioRiskMetrics } from '../types/trading.ts';
+import type {
+  BacktestResult,
+  CandleResolution,
+  PortfolioRiskMetrics,
+  SkillAutonomyMode,
+} from '../types/trading.ts';
 
 export function StrategiesView() {
   const { snapshot, runAction, setScreen, setSelectedEpic } = useTrading();
@@ -13,6 +30,7 @@ export function StrategiesView() {
   const [epicsDraft, setEpicsDraft] = useState<string[] | null>(null);
   const [resDraft, setResDraft] = useState<CandleResolution | null>(null);
   const [addEpicInput, setAddEpicInput] = useState('');
+  const [studioSkillId, setStudioSkillId] = useState<string | null>(null);
 
   if (!snapshot) return null;
 
@@ -80,6 +98,9 @@ export function StrategiesView() {
 
   const liveAcc = snapshot.accounts.find((a) => a.environment === 'LIVE');
   const liveNeedsArming = env === 'LIVE' && !liveAcc?.liveArmed;
+  const envUniverse =
+    snapshot.atieConfig?.automatedEpicsByEnv?.[env] ?? snapshot.atieConfig?.monitoredEpics ?? [];
+  const missingFromUniverse = activeEpics.filter((ep) => !envUniverse.includes(ep.toUpperCase()));
 
   return (
     <div className="space-y-4">
@@ -112,6 +133,48 @@ export function StrategiesView() {
         </div>
       </div>
 
+      {(envUniverse.length === 0 || missingFromUniverse.length > 0) && (
+        <div className="bg-[var(--bg-surface)] border border-[var(--warning)]/50 rounded-lg p-3.5 flex flex-wrap items-center justify-between gap-3 text-xs">
+          <div>
+            <div className="font-semibold text-[var(--warning)]">
+              {envUniverse.length === 0
+                ? `${env} Owner Automated Universe is Empty — Automated Strategy Entries Paused`
+                : `${missingFromUniverse.length} Assigned Epic(s) Not in ${env} Automated Universe (${missingFromUniverse.join(', ')})`}
+            </div>
+            <div className="text-[var(--text-secondary)] mt-0.5">
+              Automated signal scanning & order routing only run on instruments authorized in the {env} Owner Automated Trading Universe.
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {missingFromUniverse.length > 0 && (
+              <button
+                type="button"
+                onClick={() =>
+                  runAction(
+                    () =>
+                      api.updateAutomatedUniverse(
+                        env,
+                        Array.from(new Set([...envUniverse, ...missingFromUniverse.map((e) => e.toUpperCase())]))
+                      ),
+                    `Added ${missingFromUniverse.join(', ')} to ${env} Automated Universe`
+                  )
+                }
+                className="px-3 py-1.5 rounded-md font-semibold border border-[var(--accent-teal)] text-[var(--accent-teal)] hover:bg-[var(--accent-teal)]/10"
+              >
+                Allow {missingFromUniverse.join(', ')} in {env}
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setScreen('ai_intelligence')}
+              className="px-3 py-1.5 rounded-md font-semibold bg-[var(--accent-gold)] text-[var(--accent-gold-fg)]"
+            >
+              Configure Universe
+            </button>
+          </div>
+        </div>
+      )}
+
       {liveNeedsArming && (
         <div className="bg-[var(--bg-surface)] border border-[var(--warning)]/50 rounded-lg p-3.5 flex flex-wrap items-center justify-between gap-3 text-xs">
           <div>
@@ -129,6 +192,88 @@ export function StrategiesView() {
           >
             Arm LIVE Execution
           </button>
+        </div>
+      )}
+
+      {/* ATHEER Studio IDE: Markdown Skill Playbooks */}
+      {(snapshot.skills ?? []).length > 0 && (
+        <div className="bg-[var(--bg-surface)] border border-[var(--border-subtle)] rounded-lg p-4 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[var(--border-subtle)]">
+            <div>
+              <h2 className="font-display text-sm font-semibold">
+                ATHEER Studio IDE · Markdown Skill Playbooks ({snapshot.skills!.length})
+              </h2>
+              <p className="text-[11px] text-[var(--text-muted)]">
+                Switch autonomy (OFF / SHADOW / CO_PILOT / AUTO), validate causal anti-lookahead safety, or draft new playbooks via Natural-Language Skill Architect.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setStudioSkillId(`custom_${Date.now().toString(36)}`)}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded text-xs font-semibold bg-[var(--accent-violet)] text-white whitespace-nowrap"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              Architect New Skill
+            </button>
+          </div>
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3 text-xs">
+            {snapshot.skills!.map((sk) => (
+              <div
+                key={sk.skillId}
+                className="p-3 rounded bg-[var(--bg-input)] border border-[var(--border-subtle)] space-y-2"
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="font-display font-semibold truncate">{sk.title}</div>
+                    <div className="font-mono text-[10px] text-[var(--text-muted)]">
+                      {sk.skillId}.md · {sk.targetAsset} · {sk.horizon}
+                    </div>
+                  </div>
+                  {sk.quarantined || !sk.antiLookaheadPassed ? (
+                    <span className="inline-flex items-center gap-1 font-mono text-[10px] font-semibold text-[var(--negative)] shrink-0">
+                      <ShieldAlert className="w-3 h-3" /> QUARANTINED
+                    </span>
+                  ) : (
+                    <span className="inline-flex items-center gap-1 font-mono text-[10px] font-semibold text-[var(--positive)] shrink-0">
+                      <ShieldCheck className="w-3 h-3" /> CAUSAL OK
+                    </span>
+                  )}
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-[var(--border-subtle)]">
+                  <div className="flex items-center gap-1">
+                    {(['OFF', 'SHADOW', 'CO_PILOT', 'AUTO'] as SkillAutonomyMode[]).map((mode) => (
+                      <button
+                        key={mode}
+                        type="button"
+                        onClick={() =>
+                          void runAction(
+                            () => api.setSkillAutonomy(sk.skillId, mode),
+                            `${sk.skillId} autonomy set to ${mode}`
+                          )
+                        }
+                        className={`px-1.5 py-0.5 rounded font-mono text-[10px] border ${
+                          sk.autonomyMode === mode
+                            ? 'border-[var(--accent-teal)] text-[var(--accent-teal)] font-semibold bg-[var(--bg-surface)]'
+                            : 'border-[var(--border-subtle)] text-[var(--text-muted)]'
+                        }`}
+                      >
+                        {mode}
+                      </button>
+                    ))}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setStudioSkillId(sk.skillId)}
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded border border-[var(--border-subtle)] hover:border-[var(--accent-gold)] text-[11px] whitespace-nowrap"
+                  >
+                    <FileCode2 className="w-3 h-3 text-[var(--accent-gold)]" />
+                    Edit
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
         </div>
       )}
 
@@ -542,6 +687,14 @@ export function StrategiesView() {
           </div>
         </div>
       </div>
+
+      {studioSkillId && (
+        <SkillEditor
+          skillId={studioSkillId}
+          initialSkill={snapshot.skills?.find((s) => s.skillId === studioSkillId)}
+          onClose={() => setStudioSkillId(null)}
+        />
+      )}
     </div>
   );
 }

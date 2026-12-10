@@ -1,5 +1,16 @@
-import React, { useMemo, useState } from 'react';
-import { Copy, RefreshCw, Search, Star } from 'lucide-react';
+import React, { useEffect, useMemo, useState } from 'react';
+import {
+  ArrowDown,
+  ArrowUp,
+  Copy,
+  Maximize2,
+  Minimize2,
+  RefreshCw,
+  Search,
+  SlidersHorizontal,
+  Star,
+  X,
+} from 'lucide-react';
 import { CandlestickChart } from '../components/CandlestickChart.tsx';
 import { useTrading } from '../context/TradingContext.tsx';
 import { api } from '../services/apiClient.ts';
@@ -369,6 +380,44 @@ function formatAssetClassLabel(assetClass: AssetClass): string {
   }
 }
 
+type MarketWatchColId =
+  | 'WATCH'
+  | 'EPIC'
+  | 'CLASS'
+  | 'BID'
+  | 'ASK'
+  | 'SPREAD'
+  | 'LEVERAGE'
+  | 'VOLUME'
+  | 'SYNTH_CVD'
+  | 'CHANGE'
+  | 'STATUS'
+  | 'ACTIONS';
+
+interface MarketWatchColPref {
+  id: MarketWatchColId;
+  label: string;
+  visible: boolean;
+  alignRight?: boolean;
+}
+
+const DEFAULT_MW_COLS: MarketWatchColPref[] = [
+  { id: 'WATCH', label: 'Watch', visible: true },
+  { id: 'EPIC', label: 'Epic / Instrument', visible: true },
+  { id: 'CLASS', label: 'Asset Class / Wrapper', visible: true },
+  { id: 'BID', label: 'Bid', visible: true, alignRight: true },
+  { id: 'ASK', label: 'Ask', visible: true, alignRight: true },
+  { id: 'SPREAD', label: 'Spread', visible: true, alignRight: true },
+  { id: 'LEVERAGE', label: 'Lev / Margin', visible: true, alignRight: true },
+  { id: 'VOLUME', label: 'Volume', visible: true, alignRight: true },
+  { id: 'SYNTH_CVD', label: 'Synth CVD', visible: true, alignRight: true },
+  { id: 'CHANGE', label: '24h', visible: true, alignRight: true },
+  { id: 'STATUS', label: 'Status', visible: true },
+  { id: 'ACTIONS', label: 'Actions', visible: true, alignRight: true },
+];
+
+const MW_STORAGE_KEY = 'atheer_market_watch_cols_v4';
+
 export function MarketWatchView() {
   const {
     snapshot,
@@ -382,6 +431,44 @@ export function MarketWatchView() {
   const [filter, setFilter] = useState<'ALL' | 'WATCHLIST'>('ALL');
   const [category, setCategory] = useState<CfdCategory>('ALL');
   const [search, setSearch] = useState('');
+  const [customiseOpen, setCustomiseOpen] = useState(false);
+  const [rowDensity, setRowDensity] = useState<'compact' | 'comfortable'>(() => {
+    try {
+      const raw = localStorage.getItem(MW_STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as { density?: string };
+        return parsed.density === 'compact' ? 'compact' : 'comfortable';
+      }
+    } catch {
+      // ignore storage errors
+    }
+    return 'comfortable';
+  });
+  const [columns, setColumns] = useState<MarketWatchColPref[]>(() => {
+    try {
+      const raw = localStorage.getItem(MW_STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as { cols?: MarketWatchColPref[] };
+        if (Array.isArray(parsed.cols) && parsed.cols.length === DEFAULT_MW_COLS.length) {
+          return parsed.cols;
+        }
+      }
+    } catch {
+      // ignore storage errors
+    }
+    return DEFAULT_MW_COLS;
+  });
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(
+        MW_STORAGE_KEY,
+        JSON.stringify({ density: rowDensity, cols: columns })
+      );
+    } catch {
+      // ignore storage errors
+    }
+  }, [rowDensity, columns]);
 
   const counts = useMemo(() => {
     const instruments = snapshot?.instruments ?? [];
@@ -393,6 +480,20 @@ export function MarketWatchView() {
   }, [snapshot?.instruments]);
 
   if (!snapshot) return null;
+
+  const visibleColumns = columns.filter((c) => c.visible);
+  const cellPad = rowDensity === 'compact' ? 'py-1.5 px-2.5' : 'py-2.5 px-3';
+
+  const moveColumn = (index: number, delta: -1 | 1) => {
+    const target = index + delta;
+    if (target < 0 || target >= columns.length) return;
+    setColumns((prev) => {
+      const next = [...prev];
+      const [item] = next.splice(index, 1);
+      next.splice(target, 0, item);
+      return next;
+    });
+  };
 
   const rows = snapshot.instruments.filter((inst) => {
     if (filter === 'WATCHLIST' && !inst.inWatchlist) return false;
@@ -410,10 +511,11 @@ export function MarketWatchView() {
   });
 
   const exportCsv = () => {
-    const header = 'Epic,Name,AssetClass,Category,ContractType,Provider,Bid,Ask,Spread,Status';
+    const header = 'Epic,Name,AssetClass,Category,ContractType,Provider,Bid,Ask,Spread,SynthCVD,Status';
     const lines = rows.map((i) => {
       const q = snapshot.quotes[i.brokerEpic];
-      return `${i.brokerEpic},"${i.displayName}",${i.assetClass},"${formatAssetClassLabel(i.assetClass)}",${i.contractType},Capital.com,${q?.bid ?? ''},${q?.ask ?? ''},${q?.spread ?? ''},${i.marketStatus}`;
+      const flow = snapshot.syntheticFlow?.[i.brokerEpic];
+      return `${i.brokerEpic},"${i.displayName}",${i.assetClass},"${formatAssetClassLabel(i.assetClass)}",${i.contractType},Capital.com,${q?.bid ?? ''},${q?.ask ?? ''},${q?.spread ?? ''},${flow ? flow.synthCvd.toFixed(2) : ''},${i.marketStatus}`;
     });
     safeCopyText('Capital.com CFDs CSV', [header, ...lines].join('\n'));
   };
@@ -430,8 +532,16 @@ export function MarketWatchView() {
         <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
+            onClick={() => setCustomiseOpen(true)}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:border-[var(--accent-gold)] whitespace-nowrap"
+          >
+            <SlidersHorizontal className="w-3.5 h-3.5 text-[var(--accent-gold)]" />
+            Customise
+          </button>
+          <button
+            type="button"
             onClick={() => setCommandPaletteOpen(true)}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md border border-[var(--accent-teal)] text-[var(--accent-teal)] bg-[var(--bg-surface)] hover:bg-[var(--accent-teal)]/10"
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md border border-[var(--accent-teal)] text-[var(--accent-teal)] bg-[var(--bg-surface)] hover:bg-[var(--accent-teal)]/10 whitespace-nowrap"
           >
             <Search className="w-3.5 h-3.5" />
             Search Full Index
@@ -439,7 +549,7 @@ export function MarketWatchView() {
           <button
             type="button"
             onClick={exportCsv}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)]"
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] whitespace-nowrap"
           >
             <Copy className="w-3.5 h-3.5" />
             Copy CSV
@@ -452,7 +562,7 @@ export function MarketWatchView() {
                 'Refreshed Capital.com CFDs'
               )
             }
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md bg-[var(--accent-gold)] text-[var(--accent-gold-fg)]"
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md bg-[var(--accent-gold)] text-[var(--accent-gold-fg)] whitespace-nowrap"
           >
             <RefreshCw className="w-3.5 h-3.5" />
             Sync Capital.com CFDs
@@ -526,29 +636,30 @@ export function MarketWatchView() {
           <table className="w-full text-xs">
             <thead>
               <tr className="text-[var(--text-muted)] border-b border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)] text-left">
-                <th className="py-2.5 px-3 font-medium">Watch</th>
-                <th className="py-2.5 px-3 font-medium">Epic / Instrument</th>
-                <th className="py-2.5 px-3 font-medium">Asset Class / Wrapper</th>
-                <th className="py-2.5 px-3 font-medium text-right">Bid</th>
-                <th className="py-2.5 px-3 font-medium text-right">Ask</th>
-                <th className="py-2.5 px-3 font-medium text-right">Spread</th>
-                <th className="py-2.5 px-3 font-medium text-right">Lev / Margin</th>
-                <th className="py-2.5 px-3 font-medium text-right">Volume</th>
-                <th className="py-2.5 px-3 font-medium text-right">24h</th>
-                <th className="py-2.5 px-3 font-medium">Status</th>
-                <th className="py-2.5 px-3 font-medium text-right">Actions</th>
+                {visibleColumns.map((col) => (
+                  <th
+                    key={col.id}
+                    className={`${cellPad} font-medium ${col.alignRight ? 'text-right' : ''} whitespace-nowrap`}
+                  >
+                    {col.label}
+                  </th>
+                ))}
               </tr>
             </thead>
             <tbody>
               {rows.length === 0 ? (
                 <tr>
-                  <td colSpan={11} className="py-10 text-center text-[var(--text-muted)]">
+                  <td
+                    colSpan={Math.max(1, visibleColumns.length)}
+                    className="py-10 text-center text-[var(--text-muted)]"
+                  >
                     No Capital.com CFDs match the current filter. Connect API Vault and click Sync Capital.com CFDs to load real CFD markets.
                   </td>
                 </tr>
               ) : (
                 rows.map((inst) => {
                   const q = snapshot.quotes[inst.brokerEpic];
+                  const flow = snapshot.syntheticFlow?.[inst.brokerEpic];
                   return (
                     <tr
                       key={inst.instrumentId}
@@ -556,73 +667,138 @@ export function MarketWatchView() {
                         selectedEpic === inst.brokerEpic ? 'bg-[var(--bg-surface-elevated)]' : ''
                       }`}
                     >
-                      <td className="py-2.5 px-3">
-                        <button
-                          type="button"
-                          onClick={() => runAction(() => api.toggleWatchlist(inst.instrumentId))}
-                          className={inst.inWatchlist ? 'text-[var(--accent-gold)]' : 'text-[var(--text-muted)]'}
-                        >
-                          <Star className="w-4 h-4" fill={inst.inWatchlist ? 'currentColor' : 'none'} />
-                        </button>
-                      </td>
-                      <td className="py-2.5 px-3">
-                        <div className="font-semibold text-[var(--text-primary)]">{inst.brokerEpic}</div>
-                        <div className="text-[11px] text-[var(--text-muted)]">{inst.displayName}</div>
-                      </td>
-                      <td className="py-2.5 px-3 text-[var(--text-secondary)]">
-                        {formatAssetClassLabel(inst.assetClass)} · {inst.contractType}
-                      </td>
-                      <td className="py-2.5 px-3 text-right font-mono tabular-nums">{q?.bid ?? '—'}</td>
-                      <td className="py-2.5 px-3 text-right font-mono tabular-nums">{q?.ask ?? '—'}</td>
-                      <td className="py-2.5 px-3 text-right font-mono tabular-nums text-[var(--text-secondary)]">
-                        {q?.spread ?? '—'}
-                      </td>
-                      <td className="py-2.5 px-3 text-right font-mono tabular-nums text-[11px]">
-                        {inst.spec.leverageMax}:1 ({inst.spec.marginFactorPct.toFixed(2)}%)
-                      </td>
-                      <td className="py-2.5 px-3 text-right font-mono tabular-nums text-[11px] text-[var(--text-secondary)]">
-                        {q?.lastTradedVolume != null ? q.lastTradedVolume : '—'}
-                      </td>
-                      <td
-                        className={`py-2.5 px-3 text-right font-mono tabular-nums ${
-                          (q?.changePct24h ?? 0) >= 0 ? 'text-[var(--positive)]' : 'text-[var(--negative)]'
-                        }`}
-                      >
-                        {q ? `${q.changePct24h >= 0 ? '+' : ''}${q.changePct24h}%` : '—'}
-                      </td>
-                      <td className="py-2.5 px-3 font-mono text-[11px]">
-                        <span
-                          className={
-                            inst.marketStatus === 'TRADEABLE'
-                              ? 'text-[var(--positive)]'
-                              : 'text-[var(--warning)]'
-                          }
-                        >
-                          {inst.marketStatus}
-                        </span>
-                      </td>
-                      <td className="py-2.5 px-3 text-right space-x-2 whitespace-nowrap">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setSelectedEpic(inst.brokerEpic);
-                            setScreen('charting');
-                          }}
-                          className="px-2 py-1 rounded border border-[var(--border-subtle)] hover:border-[var(--accent-teal)]"
-                        >
-                          Chart
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setSelectedEpic(inst.brokerEpic);
-                            setScreen('order_entry');
-                          }}
-                          className="px-2.5 py-1 rounded bg-[var(--accent-gold)] text-[var(--accent-gold-fg)] font-medium"
-                        >
-                          Trade
-                        </button>
-                      </td>
+                      {visibleColumns.map((col) => {
+                        switch (col.id) {
+                          case 'WATCH':
+                            return (
+                              <td key={col.id} className={cellPad}>
+                                <button
+                                  type="button"
+                                  onClick={() => runAction(() => api.toggleWatchlist(inst.instrumentId))}
+                                  className={
+                                    inst.inWatchlist ? 'text-[var(--accent-gold)]' : 'text-[var(--text-muted)]'
+                                  }
+                                >
+                                  <Star className="w-4 h-4" fill={inst.inWatchlist ? 'currentColor' : 'none'} />
+                                </button>
+                              </td>
+                            );
+                          case 'EPIC':
+                            return (
+                              <td key={col.id} className={cellPad}>
+                                <div className="font-semibold text-[var(--text-primary)]">{inst.brokerEpic}</div>
+                                <div className="text-[11px] text-[var(--text-muted)]">{inst.displayName}</div>
+                              </td>
+                            );
+                          case 'CLASS':
+                            return (
+                              <td key={col.id} className={`${cellPad} text-[var(--text-secondary)]`}>
+                                {formatAssetClassLabel(inst.assetClass)} · {inst.contractType}
+                              </td>
+                            );
+                          case 'BID':
+                            return (
+                              <td key={col.id} className={`${cellPad} text-right font-mono tabular-nums min-w-[10ch]`}>
+                                {q?.bid ?? '—'}
+                              </td>
+                            );
+                          case 'ASK':
+                            return (
+                              <td key={col.id} className={`${cellPad} text-right font-mono tabular-nums min-w-[10ch]`}>
+                                {q?.ask ?? '—'}
+                              </td>
+                            );
+                          case 'SPREAD':
+                            return (
+                              <td
+                                key={col.id}
+                                className={`${cellPad} text-right font-mono tabular-nums min-w-[9ch] text-[var(--text-secondary)]`}
+                              >
+                                {q?.spread ?? '—'}
+                              </td>
+                            );
+                          case 'LEVERAGE':
+                            return (
+                              <td key={col.id} className={`${cellPad} text-right font-mono tabular-nums min-w-[12ch] text-[11px]`}>
+                                {inst.spec.leverageMax}:1 ({inst.spec.marginFactorPct.toFixed(2)}%)
+                              </td>
+                            );
+                          case 'VOLUME':
+                            return (
+                              <td
+                                key={col.id}
+                                className={`${cellPad} text-right font-mono tabular-nums min-w-[9ch] text-[11px] text-[var(--text-secondary)]`}
+                              >
+                                {q?.lastTradedVolume != null ? q.lastTradedVolume : '—'}
+                              </td>
+                            );
+                          case 'SYNTH_CVD':
+                            return (
+                              <td
+                                key={col.id}
+                                className={`${cellPad} text-right font-mono tabular-nums min-w-[9ch] text-[11px] ${
+                                  !flow
+                                    ? 'text-[var(--text-muted)]'
+                                    : flow.synthCvd >= 0
+                                    ? 'text-[var(--positive)]'
+                                    : 'text-[var(--negative)]'
+                                }`}
+                              >
+                                {flow ? `${flow.synthCvd >= 0 ? '+' : ''}${flow.synthCvd.toFixed(1)}` : '—'}
+                              </td>
+                            );
+                          case 'CHANGE':
+                            return (
+                              <td
+                                key={col.id}
+                                className={`${cellPad} text-right font-mono tabular-nums min-w-[8ch] ${
+                                  (q?.changePct24h ?? 0) >= 0 ? 'text-[var(--positive)]' : 'text-[var(--negative)]'
+                                }`}
+                              >
+                                {q ? `${q.changePct24h >= 0 ? '+' : ''}${q.changePct24h.toFixed(2)}%` : '—'}
+                              </td>
+                            );
+                          case 'STATUS':
+                            return (
+                              <td key={col.id} className={`${cellPad} font-mono text-[11px]`}>
+                                <span
+                                  className={
+                                    inst.marketStatus === 'TRADEABLE'
+                                      ? 'text-[var(--positive)]'
+                                      : 'text-[var(--warning)]'
+                                  }
+                                >
+                                  {inst.marketStatus}
+                                </span>
+                              </td>
+                            );
+                          case 'ACTIONS':
+                            return (
+                              <td key={col.id} className={`${cellPad} text-right space-x-2 whitespace-nowrap`}>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setSelectedEpic(inst.brokerEpic);
+                                    setScreen('ai_intelligence');
+                                  }}
+                                  className="px-2 py-1 rounded border border-[var(--border-subtle)] hover:border-[var(--accent-teal)]"
+                                >
+                                  Chart
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setSelectedEpic(inst.brokerEpic);
+                                    setScreen('order_entry');
+                                  }}
+                                  className="px-2.5 py-1 rounded bg-[var(--accent-gold)] text-[var(--accent-gold-fg)] font-medium"
+                                >
+                                  Trade
+                                </button>
+                              </td>
+                            );
+                        }
+                      })}
                     </tr>
                   );
                 })
@@ -631,12 +807,120 @@ export function MarketWatchView() {
           </table>
         </div>
       </div>
+
+      {/* Customise Slide-Out Right Drawer */}
+      {customiseOpen && (
+        <div className="fixed inset-0 z-50 flex justify-end bg-black/60" role="dialog" aria-modal="true">
+          <div className="w-full max-w-sm h-full bg-[var(--bg-surface)] border-l border-[var(--border-strong)] flex flex-col shadow-2xl">
+            <div className="px-4 py-3.5 border-b border-[var(--border-subtle)] flex items-center justify-between">
+              <div className="font-display text-sm font-semibold">Customise Market Watch</div>
+              <button
+                type="button"
+                onClick={() => setCustomiseOpen(false)}
+                aria-label="Close Customise Drawer"
+                className="p-1 rounded text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="flex-1 overflow-y-auto p-4 space-y-4 text-xs">
+              <div>
+                <div className="font-mono text-[10px] uppercase text-[var(--text-muted)] mb-2">
+                  Row Density
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  {(['comfortable', 'compact'] as const).map((d) => (
+                    <button
+                      key={d}
+                      type="button"
+                      onClick={() => setRowDensity(d)}
+                      className={`py-2 rounded border font-mono capitalize ${
+                        rowDensity === d
+                          ? 'border-[var(--accent-teal)] text-[var(--accent-teal)] bg-[var(--bg-surface-elevated)] font-semibold'
+                          : 'border-[var(--border-subtle)] text-[var(--text-secondary)]'
+                      }`}
+                    >
+                      {d}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div>
+                <div className="flex items-center justify-between mb-2">
+                  <span className="font-mono text-[10px] uppercase text-[var(--text-muted)]">
+                    Columns &amp; Order
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setColumns(DEFAULT_MW_COLS)}
+                    className="text-[11px] font-mono text-[var(--accent-teal)] hover:underline"
+                  >
+                    Reset Default
+                  </button>
+                </div>
+                <div className="space-y-1.5">
+                  {columns.map((col, idx) => (
+                    <div
+                      key={col.id}
+                      className="flex items-center justify-between gap-2 p-2 rounded bg-[var(--bg-input)] border border-[var(--border-subtle)]"
+                    >
+                      <label className="flex items-center gap-2 cursor-pointer flex-1 min-w-0">
+                        <input
+                          type="checkbox"
+                          checked={col.visible}
+                          onChange={(e) =>
+                            setColumns((prev) =>
+                              prev.map((c) =>
+                                c.id === col.id ? { ...c, visible: e.target.checked } : c
+                              )
+                            )
+                          }
+                        />
+                        <span className="truncate">{col.label}</span>
+                      </label>
+                      <div className="flex items-center gap-1 shrink-0">
+                        <button
+                          type="button"
+                          disabled={idx === 0}
+                          onClick={() => moveColumn(idx, -1)}
+                          aria-label={`Move ${col.label} up`}
+                          className="p-1 rounded border border-[var(--border-subtle)] disabled:opacity-30"
+                        >
+                          <ArrowUp className="w-3 h-3" />
+                        </button>
+                        <button
+                          type="button"
+                          disabled={idx === columns.length - 1}
+                          onClick={() => moveColumn(idx, 1)}
+                          aria-label={`Move ${col.label} down`}
+                          className="p-1 rounded border border-[var(--border-subtle)] disabled:opacity-30"
+                        >
+                          <ArrowDown className="w-3 h-3" />
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
 
 export function AdvancedChartingView() {
-  const { snapshot, selectedEpic, setSelectedEpic, setScreen, setCommandPaletteOpen } = useTrading();
+  const {
+    snapshot,
+    selectedEpic,
+    setSelectedEpic,
+    setScreen,
+    setCommandPaletteOpen,
+    zenMode,
+    toggleZenMode,
+  } = useTrading();
   if (!snapshot) return null;
 
   return (
@@ -652,7 +936,7 @@ export function AdvancedChartingView() {
           <button
             type="button"
             onClick={() => setCommandPaletteOpen(true)}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md border border-[var(--accent-teal)] text-[var(--accent-teal)] bg-[var(--bg-surface)] hover:bg-[var(--accent-teal)]/10"
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md border border-[var(--accent-teal)] text-[var(--accent-teal)] bg-[var(--bg-surface)] hover:bg-[var(--accent-teal)]/10 whitespace-nowrap"
           >
             <Search className="w-3.5 h-3.5" />
             Search CFDs
@@ -680,9 +964,17 @@ export function AdvancedChartingView() {
           )}
           <button
             type="button"
+            onClick={toggleZenMode}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-primary)] hover:border-[var(--accent-gold)] whitespace-nowrap"
+          >
+            {zenMode ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
+            {zenMode ? 'Exit Zen' : 'Zen Chart'}
+          </button>
+          <button
+            type="button"
             disabled={snapshot.instruments.length === 0}
             onClick={() => setScreen('order_entry')}
-            className="px-4 py-1.5 text-xs font-semibold rounded-md bg-[var(--accent-gold)] text-[var(--accent-gold-fg)] disabled:opacity-40"
+            className="px-4 py-1.5 text-xs font-semibold rounded-md bg-[var(--accent-gold)] text-[var(--accent-gold-fg)] disabled:opacity-40 whitespace-nowrap"
           >
             Trade {selectedEpic}
           </button>
@@ -690,7 +982,7 @@ export function AdvancedChartingView() {
       </div>
 
       <div className="bg-[var(--bg-surface)] border border-[var(--border-subtle)] rounded-lg p-4">
-        <CandlestickChart epic={snapshot.instruments.length > 0 ? selectedEpic : ''} height={500} />
+        <CandlestickChart epic={snapshot.instruments.length > 0 ? selectedEpic : ''} height={zenMode ? 680 : 500} />
       </div>
 
       <div className="bg-[var(--bg-surface)] border border-[var(--border-subtle)] rounded-lg p-3 flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--text-secondary)]">

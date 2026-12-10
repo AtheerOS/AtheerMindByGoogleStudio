@@ -187,6 +187,94 @@ service cloud.firestore {
         data.updatedAt is timestamp;
     }
 
+    function isValidGlBatchSummary(data) {
+      return data.keys().hasAll([
+          'ownerId',
+          'batchId',
+          'environment',
+          'eventType',
+          'totalDebitScaled',
+          'totalCreditScaled',
+          'isBalanced',
+          'note',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerId',
+          'batchId',
+          'environment',
+          'eventType',
+          'totalDebitScaled',
+          'totalCreditScaled',
+          'isBalanced',
+          'note',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        isValidId(data.ownerId) &&
+        data.ownerId == request.auth.uid &&
+        isValidId(data.batchId) &&
+        data.batchId.size() <= 64 &&
+        data.environment is string && isValidEnvironment(data.environment) &&
+        data.eventType is string && data.eventType.size() >= 1 && data.eventType.size() <= 48 &&
+        data.totalDebitScaled is int && data.totalDebitScaled >= 0 &&
+        data.totalCreditScaled is int && data.totalCreditScaled >= 0 &&
+        data.totalDebitScaled == data.totalCreditScaled &&
+        data.isBalanced is bool && data.isBalanced == true &&
+        data.note is string && data.note.size() <= 320 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidTradeDossierSummary(data) {
+      return data.keys().hasAll([
+          'ownerId',
+          'dossierId',
+          'environment',
+          'brokerEpic',
+          'direction',
+          'skillId',
+          'status',
+          'realizedPips',
+          'maxFavorablePips',
+          'maxAdversePips',
+          'entryRationale',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerId',
+          'dossierId',
+          'environment',
+          'brokerEpic',
+          'direction',
+          'skillId',
+          'status',
+          'realizedPips',
+          'maxFavorablePips',
+          'maxAdversePips',
+          'entryRationale',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        isValidId(data.ownerId) &&
+        data.ownerId == request.auth.uid &&
+        isValidId(data.dossierId) &&
+        data.dossierId.size() <= 64 &&
+        data.environment is string && isValidEnvironment(data.environment) &&
+        data.brokerEpic is string && data.brokerEpic.size() >= 1 && data.brokerEpic.size() <= 64 &&
+        data.direction is string && data.direction in ['BUY', 'SELL'] &&
+        data.skillId is string && data.skillId.size() >= 1 && data.skillId.size() <= 64 &&
+        data.status is string && data.status in ['OPEN', 'CLOSED'] &&
+        data.realizedPips is number && data.realizedPips >= -1000000 && data.realizedPips <= 1000000 &&
+        data.maxFavorablePips is number && data.maxFavorablePips >= -1000000 && data.maxFavorablePips <= 1000000 &&
+        data.maxAdversePips is number && data.maxAdversePips >= -1000000 && data.maxAdversePips <= 1000000 &&
+        data.entryRationale is string && data.entryRationale.size() >= 1 && data.entryRationale.size() <= 1000 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
     match /users/{userId}/preferences/{profileId} {
       allow get: if isValidId(userId) && isValidId(profileId) && isOwner(userId) && (resource == null || existing().ownerId == request.auth.uid);
       allow list: if isValidId(userId) && isOwner(userId) && resource.data.ownerId == request.auth.uid;
@@ -300,6 +388,48 @@ service cloud.firestore {
           'updatedAt'
         ]);
       allow delete: if isValidId(userId) && isValidId(runId) && isOwner(userId) && existing().ownerId == request.auth.uid;
+    }
+
+    match /users/{userId}/glBatches/{batchId} {
+      allow get: if isValidId(userId) && isValidId(batchId) && isOwner(userId) && (resource == null || existing().ownerId == request.auth.uid);
+      allow list: if isValidId(userId) && isOwner(userId) && resource.data.ownerId == request.auth.uid;
+      allow create: if isValidId(userId) &&
+        isValidId(batchId) &&
+        isOwner(userId) &&
+        isValidGlBatchSummary(incoming()) &&
+        incoming().batchId == batchId &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if false;
+      allow delete: if isValidId(userId) && isValidId(batchId) && isOwner(userId) && existing().ownerId == request.auth.uid;
+    }
+
+    match /users/{userId}/dossiers/{dossierId} {
+      allow get: if isValidId(userId) && isValidId(dossierId) && isOwner(userId) && (resource == null || existing().ownerId == request.auth.uid);
+      allow list: if isValidId(userId) && isOwner(userId) && resource.data.ownerId == request.auth.uid;
+      allow create: if isValidId(userId) &&
+        isValidId(dossierId) &&
+        isOwner(userId) &&
+        isValidTradeDossierSummary(incoming()) &&
+        incoming().dossierId == dossierId &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(userId) &&
+        isValidId(dossierId) &&
+        isOwner(userId) &&
+        isValidTradeDossierSummary(incoming()) &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().dossierId == existing().dossierId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'status',
+          'realizedPips',
+          'maxFavorablePips',
+          'maxAdversePips',
+          'updatedAt'
+        ]);
+      allow delete: if isValidId(userId) && isValidId(dossierId) && isOwner(userId) && existing().ownerId == request.auth.uid;
     }
   }
 }

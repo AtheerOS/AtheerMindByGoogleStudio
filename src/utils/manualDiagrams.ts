@@ -27,7 +27,7 @@ export const MANUAL_MERMAID_DIAGRAMS: ManualMermaidSpec[] = [
   UI --> RISK
   ATIE -->|"Actionable Proposal (Auto-Trade ON)"| RISK
   ATIE -->|"SIGNAL_ONLY Log (Auto-Trade OFF)"| UI
-  ACTIVE -->|"TRAIL_STOP / PARTIAL_CLOSE / TAKE_PROFIT / EXIT_FLAT"| OMS
+  ACTIVE -->|"PROTECT / TRAIL / PARTIAL / EARLY / STRUCTURAL / ROTATE / EMERGENCY"| OMS
   RISK -->|"Approved Command + Idempotency Key"| OMS
   OMS --> BROKER
   BROKER -->|"Live Fills, Sub-Account Margin & Reconcile"| UI`,
@@ -92,14 +92,18 @@ export const MANUAL_MERMAID_DIAGRAMS: ManualMermaidSpec[] = [
   POS --> MICRO
   MICRO --> PROB
   PROB --> OPP
-  OPP --> G1{"Structural Invalidation? (Regime Flip + Opposing Sweep)"}
-  G1 -->|"Yes"| EXIT["EXIT_FLAT (100% Market Close)"]
-  G1 -->|"No"| G2{"Profit >= 0.7R AND (OppCost >= Threshold OR EV_hold <= 0)?"}
-  G2 -->|"Yes"| TP["TAKE_PROFIT_NOW (Rotate Capital)"]
-  G2 -->|"No"| G3{"Profit >= 1.15R AND Momentum Stall / Target 65%+?"}
+  OPP --> G0{"Critical Margin / Extreme Spread Shock?"}
+  G0 -->|"Yes"| EMERG["EMERGENCY_EXIT (100% Risk-Reducing Close)"]
+  G0 -->|"No"| G1{"Structural Invalidation? (Regime Flip + Opposing Sweep)"}
+  G1 -->|"Yes"| EXIT["STRUCTURAL_EXIT (100% Market Close)"]
+  G1 -->|"No"| G2{"Profit >= 0.55R & Cost-Adjusted Alt OppCost >= Threshold?"}
+  G2 -->|"Yes"| ROT["OPPORTUNITY_ROTATION (Rotate Capital)"]
+  G2 -->|"No"| G2B{"Momentum Deceleration / Large MFE Giveback?"}
+  G2B -->|"Yes"| EARLY["EARLY_EXIT (Lock Profit)"]
+  G2B -->|"No"| G3{"Profit >= 1.15R & Momentum Stall / Target 65%+?"}
   G3 -->|"Yes"| PC["PARTIAL_CLOSE (Quantized Step + Trail Runner)"]
-  G3 -->|"No"| G4{"Profit >= TrailMinR AND Monotonic SL Tightens?"}
-  G4 -->|"Yes"| TRAIL["TRAIL_STOP (Ratchet Asset-Class ATR Stop)"]
+  G3 -->|"No"| G4{"Profit >= TrailMinR & Monotonic SL Tightens?"}
+  G4 -->|"Yes"| TRAIL["TRAIL_STOP / PROTECT_PROFIT (Never Loosens)"]
   G4 -->|"No"| HOLD["HOLD (Maintain Current Structure)"]`,
   },
 ];

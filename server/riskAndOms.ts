@@ -1,37 +1,64 @@
 import crypto from 'crypto';
-import { quantizePartialCloseSize } from './atieEngine.ts';
+import {
+  quantizePartialCloseSize,
+  updatePositionExcursionTelemetry,
+} from './atieEngine.ts';
+import {
+  closeTradeDossier,
+  createTradeDossier,
+  postCloseSettlementBatch,
+  postDemoTopUpBatch,
+  postOpenMarginEncumbranceBatch,
+  updateDossierExcursion,
+} from './doubleEntryLedger.ts';
 import type { CapitalComAdapter } from './capitalAdapter.ts';
 import type { IExecutionAdapter } from './executionAdapter.ts';
 import type { MarketFeedStore } from './marketFeed.ts';
 import { PaperExecutionAdapter } from './paperAdapter.ts';
 import {
+  appendLedgerTransaction,
+  computeLedgerTradingPnlInWindow,
+  supersedeProvisionalDealLedger,
+} from './performanceLedger.ts';
+import {
   computeMaxCompliantOrderSize,
+  computeSmallAccountSizingDiagnostics,
   getAssetClassAllocationBucket,
   getQuoteToAccountRate,
   resolveEffectiveAllocationLimit,
   resolveInstrumentLeverage,
   resolveQuoteToAccountRateStrict,
 } from './sizingAndFx.ts';
+import { calculatePipsBetweenPrices } from './smcDetector.ts';
 import type { StateStore } from './store.ts';
 import type {
   AssetClass,
   BrokerAccount,
   BrokerEnvironment,
   BrokerSubAccount,
+  GlJournalBatch,
+  LedgerTransactionType,
   MarketQuote,
   OrderCommand,
+  OrderDirection,
   OutboxCommandRecord,
   PortfolioRiskMetrics,
   Position,
   PositionRiskBreakdown,
+  QuickCalcPreview,
   RiskCheckItem,
   RiskPreflightRequest,
   RiskPreflightResult,
+  RiskSizingDiagnostics,
 } from './types.ts';
 
 export class RiskAndOmsEngine {
   private recentOrderTimestamps: number[] = [];
   private idempotencyRegistry: Map<string, string> = new Map();
+  private inFlightPositionOps: Map<string, string> = new Map();
+  private inFlightPositionIdempotency: Map<string, Promise<unknown>> = new Map();
+  private inFlightOrderIdempotency: Map<string, Promise<OrderCommand>> = new Map();
+  private lastLedgerSyncMs: Partial<Record<BrokerEnvironment, number>> = {};
   private paperAdapter: PaperExecutionAdapter;
 
   constructor(
@@ -51,6 +78,9 @@ export class RiskAndOmsEngine {
     if (!store.state.idempotencyRecords) {
       store.state.idempotencyRecords = {};
     }
+    if (!store.state.positionIdempotencyRecords) {
+      store.state.positionIdempotencyRecords = {};
+    }
     for (const [k, v] of Object.entries(store.state.idempotencyRecords)) {
       this.idempotencyRegistry.set(k, v);
     }
@@ -59,6 +89,25 @@ export class RiskAndOmsEngine {
         this.idempotencyRegistry.set(o.idempotencyKey, o.commandId);
         store.state.idempotencyRecords[o.idempotencyKey] = o.commandId;
       }
+    }
+  }
+
+  private async withPositionLock<T>(
+    positionId: string,
+    operationName: string,
+    fn: () => Promise<T>
+  ): Promise<T> {
+    const activeOp = this.inFlightPositionOps.get(positionId);
+    if (activeOp) {
+      throw new Error(
+        `Concurrent position operation blocked: ${activeOp} already in progress for ${positionId}`
+      );
+    }
+    this.inFlightPositionOps.set(positionId, operationName);
+    try {
+      return await fn();
+    } finally {
+      this.inFlightPositionOps.delete(positionId);
     }
   }
 
@@ -181,7 +230,9 @@ export class RiskAndOmsEngine {
       (targetAcc?.accountId && subAccounts.some((s) => s.accountId === targetAcc.accountId)
         ? targetAcc.accountId
         : undefined) ??
-      this.capitalAdapter.getCurrentAccountId(environment) ??
+      (environment !== 'PAPER' && typeof this.capitalAdapter.getCurrentAccountId === 'function'
+        ? this.capitalAdapter.getCurrentAccountId(environment)
+        : undefined) ??
       subAccounts.find((s) => s.preferred)?.accountId ??
       subAccounts[0]?.accountId ??
       null;
@@ -275,8 +326,14 @@ export class RiskAndOmsEngine {
     const subCurrencyMap = new Map(subAccounts.map((s) => [s.accountId, s.currency]));
     const defaultCurrency = selectedSub?.currency ?? targetAcc?.currency ?? 'USD';
 
+    const prevOpen = this.store.state.positions.filter(
+      (p) => p.environment === environment && p.status === 'OPEN'
+    );
+    const prevByDealId = new Map(prevOpen.map((p) => [p.dealId, p]));
+
     const liveOpenDealIds = new Set(liveOpen.map((p) => p.dealId));
     for (const lp of liveOpen) {
+      const prev = prevByDealId.get(lp.dealId);
       const inst = this.store.state.instruments.find((i) => i.brokerEpic === lp.brokerEpic);
       const acctCurr = subCurrencyMap.get(lp.accountId) ?? defaultCurrency;
       const rate = getQuoteToAccountRate(inst?.quoteCurrency ?? 'USD', acctCurr, envQuotes);
@@ -289,11 +346,68 @@ export class RiskAndOmsEngine {
       lp.marginUsed = Number((lp.entryPrice * lp.size * contractSize * rate * marginPct).toFixed(2));
       lp.leverageUsed =
         inst?.spec.leverageMax ?? (marginPct > 0 ? Math.max(1, Math.round(1 / marginPct)) : 200);
+      if (prev) {
+        lp.initialSize = prev.initialSize ?? prev.size;
+        lp.realizedPartialPnl = prev.realizedPartialPnl ?? 0;
+        lp.partialCloseCount = prev.partialCloseCount ?? 0;
+        lp.lastPartialCloseAt = prev.lastPartialCloseAt ?? null;
+        lp.maxFavorablePrice = prev.maxFavorablePrice;
+        lp.maxAdversePrice = prev.maxAdversePrice;
+        lp.mfeR = prev.mfeR;
+        lp.maeR = prev.maeR;
+        lp.reconciliationStatus = prev.reconciliationStatus ?? 'CONFIRMED';
+        lp.pendingCloseOutboxId = prev.pendingCloseOutboxId ?? null;
+        lp.lastManagedAt = prev.lastManagedAt ?? null;
+        lp.lastManagementAction = prev.lastManagementAction ?? null;
+        if (prev.origin === 'STRATEGY') {
+          lp.origin = 'STRATEGY';
+          lp.strategyId = prev.strategyId;
+        }
+      } else {
+        lp.initialSize = lp.size;
+        lp.realizedPartialPnl = lp.realizedPartialPnl ?? 0;
+        lp.partialCloseCount = lp.partialCloseCount ?? 0;
+        lp.reconciliationStatus = lp.reconciliationStatus ?? 'CONFIRMED';
+        try {
+          postOpenMarginEncumbranceBatch(this.store.state, {
+            environment,
+            accountId: lp.accountId,
+            dealId: lp.dealId,
+            positionId: lp.positionId,
+            brokerEpic: lp.brokerEpic,
+            marginUsd: lp.marginUsed,
+            commissionUsd: lp.commissionPaid ?? 0,
+            currency: acctCurr,
+          });
+          const hasDossier = this.store.state.tradeDossiers?.some(
+            (d) => d.positionId === lp.positionId || d.dealId === lp.dealId
+          );
+          if (!hasDossier) {
+            createTradeDossier(this.store.state, {
+              positionId: lp.positionId,
+              dealId: lp.dealId,
+              environment,
+              accountId: lp.accountId,
+              brokerEpic: lp.brokerEpic,
+              direction: lp.direction,
+              origin: lp.origin,
+              skillId: lp.strategyId ?? 'manual_or_broker_sync',
+              requestedSize: lp.size,
+              executedPrice: lp.entryPrice,
+              stopLoss: lp.stopLoss,
+              takeProfit: lp.takeProfit,
+              entrySpreadPips: 0,
+              entryRationale: `Position reconciled from ${environment} execution (${lp.origin}).`,
+            });
+          }
+        } catch {
+          // Non-fatal if GL batch already recorded
+        }
+      }
+      const markPrice = lp.direction === 'BUY' ? lp.currentBid : lp.currentAsk;
+      updatePositionExcursionTelemetry(lp, markPrice);
     }
 
-    const prevOpen = this.store.state.positions.filter(
-      (p) => p.environment === environment && p.status === 'OPEN'
-    );
     const closedByBroker: Position[] = [];
     const preservedUnqueriedOpen: Position[] = [];
 
@@ -304,11 +418,37 @@ export class RiskAndOmsEngine {
         continue;
       }
       if (!liveOpenDealIds.has(prev.dealId)) {
+        const pendingCloseObx = (this.store.state.outboxCommands ?? []).find(
+          (o) =>
+            o.environment === environment &&
+            (o.operation === 'CLOSE_POSITION' || o.operation === 'PARTIAL_CLOSE_POSITION') &&
+            o.status === 'RECONCILIATION_REQUIRED' &&
+            String(o.payload?.dealId ?? '') === prev.dealId
+        );
         const liveQ = this.marketFeed.getQuote(environment, prev.brokerEpic);
-        const closePrice =
+        let closePrice =
           prev.direction === 'BUY'
             ? liveQ?.bid ?? prev.currentBid ?? prev.entryPrice
             : liveQ?.ask ?? prev.currentAsk ?? prev.entryPrice;
+
+        if (pendingCloseObx?.payload?.dealReference) {
+          try {
+            const confirm = await adapter.getConfirmation(
+              environment,
+              String(pendingCloseObx.payload.dealReference),
+              2
+            );
+            if (confirm.dealStatus === 'ACCEPTED' && typeof confirm.level === 'number') {
+              closePrice = confirm.level;
+            }
+          } catch {
+            // Broker /positions already confirmed deal removal; keep best verified quote
+          }
+          pendingCloseObx.status = 'CONFIRMED';
+          pendingCloseObx.lastError = null;
+          pendingCloseObx.updatedAt = nowIso;
+        }
+
         const inst = this.store.state.instruments.find((i) => i.brokerEpic === prev.brokerEpic);
         const contractSize = inst?.spec.contractSize ?? 1;
         const acctCurr = subCurrencyMap.get(prev.accountId) ?? defaultCurrency;
@@ -317,11 +457,13 @@ export class RiskAndOmsEngine {
           (prev.direction === 'BUY'
             ? (closePrice - prev.entryPrice) * prev.size * contractSize
             : (prev.entryPrice - closePrice) * prev.size * contractSize) * rate;
-        const realizedRounded = Number(realized.toFixed(2));
+        const realizedRounded = Number((realized + (prev.realizedPartialPnl ?? 0)).toFixed(2));
 
         const closedRecord: Position = {
           ...prev,
           status: 'CLOSED',
+          reconciliationStatus: 'CONFIRMED',
+          pendingCloseOutboxId: null,
           closePrice,
           realizedPnl: realizedRounded,
           unrealizedPnl: 0,
@@ -330,14 +472,48 @@ export class RiskAndOmsEngine {
         };
         closedByBroker.push(closedRecord);
         changed = true;
+        this.resolveAmbiguousIncident(prev.dealId, nowIso);
+        this.resolveAmbiguousIncident(prev.positionId, nowIso);
+
+        try {
+          postCloseSettlementBatch(this.store.state, {
+            environment,
+            accountId: prev.accountId,
+            dealId: prev.dealId,
+            positionId: prev.positionId,
+            brokerEpic: prev.brokerEpic,
+            releasedMarginUsd: prev.marginUsed,
+            realizedPnlUsd: Number(realized.toFixed(2)),
+            swapUsd: prev.financingCost ?? 0,
+            commissionUsd: prev.commissionPaid ?? 0,
+            currency: acctCurr,
+            externalRefSuffix: 'broker-reconcile',
+          });
+          const closedPips = calculatePipsBetweenPrices(
+            prev.brokerEpic,
+            prev.entryPrice,
+            closePrice,
+            prev.direction
+          );
+          closeTradeDossier(this.store.state, {
+            positionId: prev.positionId,
+            realizedPnlUsd: realizedRounded,
+            realizedPips: closedPips,
+            closeReason: pendingCloseObx
+              ? 'OMS Reconciled Close'
+              : 'Broker Stop/Target Settlement',
+          });
+        } catch {
+          // Non-fatal if already settled
+        }
 
         this.store.appendAudit({
-          actor: 'Capital.com Broker',
+          actor: pendingCloseObx ? 'OMS Reconciler' : 'Capital.com Broker',
           domain: 'OMS',
           environment,
-          action: 'POSITION_CLOSED_BY_BROKER',
+          action: pendingCloseObx ? 'POSITION_CLOSE_RECONCILED' : 'POSITION_CLOSED_BY_BROKER',
           correlationId: prev.dealId,
-          summary: `${prev.direction} ${prev.size} ${prev.brokerEpic} (${prev.accountName ?? prev.accountId}) closed externally by broker @ ${closePrice} (P&L ${realizedRounded >= 0 ? '+' : ''}$${realizedRounded.toFixed(2)})`,
+          summary: `${prev.direction} ${prev.size} ${prev.brokerEpic} (${prev.accountName ?? prev.accountId}) confirmed closed @ ${closePrice} (P&L ${realizedRounded >= 0 ? '+' : ''}$${realizedRounded.toFixed(2)})`,
         });
         this.store.pushNotification({
           category: 'POSITION',
@@ -352,6 +528,49 @@ export class RiskAndOmsEngine {
     const allEnvOpen = [...liveOpen, ...preservedUnqueriedOpen];
     if (prevOpen.length !== allEnvOpen.length) {
       changed = true;
+    }
+
+    // Reconcile any remaining RECONCILIATION_REQUIRED close/partial-close outbox entries whose deal is still listed OPEN
+    for (const lp of allEnvOpen) {
+      if (lp.reconciliationStatus !== 'RECONCILIATION_REQUIRED') continue;
+      const pendingObx = (this.store.state.outboxCommands ?? []).find(
+        (o) =>
+          o.environment === environment &&
+          (o.operation === 'CLOSE_POSITION' || o.operation === 'PARTIAL_CLOSE_POSITION') &&
+          o.status === 'RECONCILIATION_REQUIRED' &&
+          String(o.payload?.dealId ?? '') === lp.dealId
+      );
+      if (pendingObx?.payload?.dealReference) {
+        try {
+          const confirm = await adapter.getConfirmation(
+            environment,
+            String(pendingObx.payload.dealReference),
+            1
+          );
+          if (confirm.dealStatus === 'REJECTED') {
+            pendingObx.status = 'FAILED';
+            pendingObx.lastError = confirm.reason ?? 'Broker rejected close/partial-close';
+            pendingObx.updatedAt = nowIso;
+            lp.reconciliationStatus = 'CONFIRMED';
+            lp.pendingCloseOutboxId = null;
+            this.resolveAmbiguousIncident(lp.dealId, nowIso);
+            changed = true;
+          } else if (
+            confirm.dealStatus === 'ACCEPTED' &&
+            pendingObx.operation === 'PARTIAL_CLOSE_POSITION'
+          ) {
+            pendingObx.status = 'CONFIRMED';
+            pendingObx.lastError = null;
+            pendingObx.updatedAt = nowIso;
+            lp.reconciliationStatus = 'CONFIRMED';
+            lp.pendingCloseOutboxId = null;
+            this.resolveAmbiguousIncident(lp.dealId, nowIso);
+            changed = true;
+          }
+        } catch {
+          // Keep RECONCILIATION_REQUIRED while pending broker response
+        }
+      }
     }
 
     // Preserve historical CLOSED positions + newly closed-by-broker records alongside live OPEN positions
@@ -474,8 +693,99 @@ export class RiskAndOmsEngine {
       changed = true;
     }
 
+    if (environment !== 'PAPER') {
+      const nowMs = Date.now();
+      const lastSync = this.lastLedgerSyncMs[environment] ?? 0;
+      if (options?.fullSubAccountSweep || nowMs - lastSync >= 30_000) {
+        const ledgerRes = await this.syncBrokerLedgerTransactions(
+          environment,
+          selectedSub?.accountId ?? activeSubId ?? undefined
+        ).catch(() => ({ inserted: 0 }));
+        if (ledgerRes.inserted > 0) {
+          changed = true;
+        }
+      }
+    }
+
     this.store.save();
     return { closedPositions: closedByBroker, changed };
+  }
+
+  public async syncBrokerLedgerTransactions(
+    environment: BrokerEnvironment,
+    targetAccountId?: string
+  ): Promise<{ inserted: number }> {
+    if (environment === 'PAPER') {
+      return { inserted: 0 };
+    }
+    if (!this.capitalAdapter.hasActiveSession(environment)) {
+      return { inserted: 0 };
+    }
+    this.lastLedgerSyncMs[environment] = Date.now();
+    const envAcc = this.store.state.accounts.find((a) => a.environment === environment);
+    const defaultAccountId =
+      targetAccountId ??
+      this.capitalAdapter.getCurrentAccountId(environment) ??
+      envAcc?.accountId ??
+      `${environment.toLowerCase()}-account`;
+    const defaultCurrency =
+      envAcc?.subAccounts?.find((sa) => sa.accountId === defaultAccountId)?.currency ??
+      envAcc?.currency ??
+      'USD';
+
+    const fromIso = new Date(Date.now() - 30 * 86_400_000).toISOString();
+    const rawTxs = await this.capitalAdapter.fetchTransactions(environment, fromIso);
+    let inserted = 0;
+
+    for (const tx of rawTxs) {
+      const rawType = tx.transactionType.toUpperCase();
+      let mappedType: LedgerTransactionType = 'ADJUSTMENT';
+      if (rawType.includes('DEPOSIT') || rawType.includes('TRANSFER_IN')) {
+        mappedType = 'DEPOSIT';
+      } else if (rawType.includes('WITHDRAW') || rawType.includes('TRANSFER_OUT')) {
+        mappedType = 'WITHDRAWAL';
+      } else if (rawType.includes('SWAP') || rawType.includes('FINANC') || rawType.includes('OVERNIGHT')) {
+        mappedType = 'FINANCING';
+      } else if (rawType.includes('COMM') || rawType.includes('FEE')) {
+        mappedType = 'COMMISSION';
+      } else if (rawType.includes('PARTIAL')) {
+        mappedType = 'PARTIAL_CLOSE';
+      } else if (rawType.includes('TRADE') || rawType.includes('CLOSE') || rawType.includes('PROFIT')) {
+        mappedType = 'TRADE_CLOSE';
+      }
+
+      if (tx.dealId && (mappedType === 'TRADE_CLOSE' || mappedType === 'PARTIAL_CLOSE')) {
+        supersedeProvisionalDealLedger(this.store.state, environment, tx.dealId);
+      }
+
+      const extRef = `cap-tx-${environment}-${tx.reference}`;
+      const isFinancing = mappedType === 'FINANCING';
+      const isComm = mappedType === 'COMMISSION';
+      const isCashflow = mappedType === 'DEPOSIT' || mappedType === 'WITHDRAWAL';
+      const netSigned =
+        mappedType === 'WITHDRAWAL' ? -Math.abs(tx.amount) : mappedType === 'DEPOSIT' ? Math.abs(tx.amount) : tx.amount;
+
+      const res = appendLedgerTransaction(this.store.state, {
+        externalRef: extRef,
+        environment,
+        accountId: defaultAccountId,
+        brokerEpic: tx.instrumentName,
+        dealId: tx.dealId,
+        type: mappedType,
+        size: tx.size,
+        grossAmount: isFinancing || isComm || isCashflow ? (isCashflow ? netSigned : 0) : netSigned,
+        commission: isComm ? Math.abs(netSigned) : 0,
+        financing: isFinancing ? netSigned : 0,
+        netAmount: netSigned,
+        currency: tx.currency || defaultCurrency,
+        executedAt: tx.dateUtc,
+        source: 'CAPITAL_COM',
+        note: tx.note || `${tx.transactionType}${tx.instrumentName ? ` · ${tx.instrumentName}` : ''}`,
+      });
+      if (res.inserted) inserted++;
+    }
+
+    return { inserted };
   }
 
   private roundToTick(price: number | null | undefined, tickSize?: number): number | null {
@@ -654,6 +964,7 @@ export class RiskAndOmsEngine {
           pos.currentBid = q.bid;
           pos.currentAsk = q.ask;
           const markPrice = pos.direction === 'BUY' ? q.bid : q.ask;
+          updatePositionExcursionTelemetry(pos, markPrice);
           const contractSize = inst?.spec.contractSize ?? 1;
           const rate = getQuoteToAccountRate(inst?.quoteCurrency ?? 'USD', acctCurr, quotes);
           const pnl =
@@ -661,6 +972,14 @@ export class RiskAndOmsEngine {
               ? (markPrice - pos.entryPrice) * pos.size * contractSize
               : (pos.entryPrice - markPrice) * pos.size * contractSize) * rate;
           pos.unrealizedPnl = Number(pnl.toFixed(2));
+          updateDossierExcursion(this.store.state, {
+            positionId: pos.positionId,
+            brokerEpic: pos.brokerEpic,
+            direction: pos.direction,
+            entryPrice: pos.entryPrice,
+            currentPrice: markPrice,
+            unrealizedPnlUsd: pos.unrealizedPnl,
+          });
         }
         pnlBySub.set(pos.accountId, (pnlBySub.get(pos.accountId) ?? 0) + pos.unrealizedPnl);
       }
@@ -730,15 +1049,44 @@ export class RiskAndOmsEngine {
     const quote = inst ? this.marketFeed.getQuote(req.environment, inst.brokerEpic) : undefined;
     const policy = state.riskPolicy[req.environment];
 
-    // 0. Automated Trading Policy check for non-manual origins
-    if (req.origin !== 'MANUAL' && !policy.allowAutomatedTrading) {
-      checks.push({
-        code: 'AUTOMATED_TRADING_DISABLED',
-        label: 'Automated Trading Policy',
-        status: 'FAIL',
-        detail: `${req.environment} Risk Policy has allowAutomatedTrading disabled`,
-      });
-      reasons.push(`Automated trading disabled in ${req.environment} policy`);
+    // 0. Automated Trading Policy & Owner Automated Universe check for non-manual origins
+    if (req.origin !== 'MANUAL') {
+      if (!policy.allowAutomatedTrading) {
+        checks.push({
+          code: 'AUTOMATED_TRADING_DISABLED',
+          label: 'Automated Trading Policy',
+          status: 'FAIL',
+          detail: `${req.environment} Risk Policy has allowAutomatedTrading disabled`,
+        });
+        reasons.push(`Automated trading disabled in ${req.environment} policy`);
+      }
+
+      const allowedUniverse = state.atieConfig?.automatedEpicsByEnv?.[req.environment] ?? [];
+      const epicCode = inst?.brokerEpic?.toUpperCase() ?? '';
+      if (allowedUniverse.length === 0) {
+        checks.push({
+          code: 'AUTOMATED_UNIVERSE_EMPTY',
+          label: 'Owner Automated Universe',
+          status: 'FAIL',
+          detail: `Owner Automated Universe for ${req.environment} is empty — automated new entries are paused until instruments are selected`,
+        });
+        reasons.push(`Owner Automated Universe for ${req.environment} is empty`);
+      } else if (!epicCode || !allowedUniverse.includes(epicCode)) {
+        checks.push({
+          code: 'AUTOMATED_UNIVERSE_BLOCKED',
+          label: 'Owner Automated Universe',
+          status: 'FAIL',
+          detail: `${epicCode || req.instrumentId} is not in the Owner Automated Universe for ${req.environment}`,
+        });
+        reasons.push(`${epicCode || req.instrumentId} not in ${req.environment} Automated Universe`);
+      } else {
+        checks.push({
+          code: 'AUTOMATED_UNIVERSE_OK',
+          label: 'Owner Automated Universe',
+          status: 'PASS',
+          detail: `${epicCode} authorized in ${req.environment} Automated Universe`,
+        });
+      }
     }
 
     // 1. Execution session & Environment / Live Arming check
@@ -850,16 +1198,28 @@ export class RiskAndOmsEngine {
       });
     }
 
-    // 4. Quote freshness & side pricing
-    const quoteAgeMs = quote ? Date.now() - new Date(quote.ingestedAt).getTime() : Infinity;
-    if (!quote || quote.quality !== 'VALID' || quoteAgeMs > policy.maxQuoteAgeMs) {
+    // 4. Quote freshness (both local ingestedAt and broker-source timestamp) & side pricing
+    const ingestedAgeMs = quote ? Date.now() - Date.parse(quote.ingestedAt) : Infinity;
+    const brokerTsMs = quote ? Date.parse(quote.timestamp) : NaN;
+    const brokerAgeMs = Number.isFinite(brokerTsMs) ? Date.now() - brokerTsMs : Infinity;
+    const quoteAgeMs = Math.max(
+      Number.isFinite(ingestedAgeMs) ? ingestedAgeMs : Infinity,
+      brokerAgeMs
+    );
+    const effectiveMaxQuoteAgeMs =
+      typeof req.strictMaxQuoteAgeMs === 'number' && req.strictMaxQuoteAgeMs > 0
+        ? req.strictMaxQuoteAgeMs
+        : req.origin === 'AI_AGENT'
+        ? Math.min(policy.maxQuoteAgeMs, 2000)
+        : policy.maxQuoteAgeMs;
+    if (!quote || quote.quality !== 'VALID' || quoteAgeMs > effectiveMaxQuoteAgeMs) {
       checks.push({
         code: 'QUOTE_STALE_OR_UNKNOWN',
         label: 'Market Data Freshness',
         status: 'FAIL',
         detail: `Capital.com quote ${quote?.quality ?? 'UNAVAILABLE'} (age ${
           Number.isFinite(quoteAgeMs) ? `${quoteAgeMs}ms` : 'N/A'
-        })`,
+        } > max ${effectiveMaxQuoteAgeMs}ms)`,
       });
       reasons.push('Stale or unavailable Capital.com quote');
     } else {
@@ -1082,6 +1442,7 @@ export class RiskAndOmsEngine {
     const budgetPct = allocCheck.limitPct;
 
     let recommendedSize = size;
+    let sizingDiagnostics: RiskSizingDiagnostics | undefined;
     if (inst && account && account.equity > 0 && executablePrice > 0) {
       const sizingResult = computeMaxCompliantOrderSize({
         equity: account.equity,
@@ -1104,6 +1465,23 @@ export class RiskAndOmsEngine {
         maxDealSize: inst.spec.maxDealSize,
       });
       recommendedSize = sizingResult.recommendedSize;
+      sizingDiagnostics = computeSmallAccountSizingDiagnostics({
+        equity: account.equity,
+        executablePrice,
+        contractSize,
+        quoteToAccountRate,
+        stopDistance,
+        spreadPerUnit: quote?.spread ?? 0,
+        includeSpreadInRisk: req.orderType !== 'MARKET' && state.positionSizing.includeEstimatedCosts,
+        effectiveMaxRiskPerTradePct,
+        effectiveMarginFactor,
+        maxPortfolioExposurePct: policy.maxPortfolioExposurePct,
+        marginReserveMinPct: policy.marginReserveMinPct,
+        assetClassBudgetPct: budgetPct,
+        minDealSize: inst.spec.minDealSize || 0.01,
+        sizeIncrement: inst.spec.sizeIncrement || inst.spec.minDealSize || 0.01,
+        sizingResult,
+      });
     }
 
     if (account && account.equity > 0 && worstCaseRiskPct > effectiveMaxRiskPerTradePct) {
@@ -1329,6 +1707,7 @@ export class RiskAndOmsEngine {
       worstCaseRiskPct: Number(worstCaseRiskPct.toFixed(2)),
       recommendedSize,
       quoteToAccountRate: Number(quoteToAccountRate.toFixed(6)),
+      sizingDiagnostics,
       checks,
       reasons,
     };
@@ -1346,7 +1725,28 @@ export class RiskAndOmsEngine {
     if (baseEq <= 0) return { dailyLossPct: 0, weeklyLossPct: 0 };
 
     const nowMs = Date.now();
-    const todayPrefix = new Date(nowMs).toISOString().slice(0, 10);
+    const nowIso = new Date(nowMs).toISOString();
+    const ledgerWindow = computeLedgerTradingPnlInWindow(
+      this.store.state,
+      environment,
+      account.accountId,
+      { nowIso }
+    );
+    if (ledgerWindow.hasLedgerEntries) {
+      const effectiveTodayPnl =
+        environment === 'PAPER'
+          ? ledgerWindow.todayTradingPnl
+          : Math.min(account.realizedPnlToday, ledgerWindow.todayTradingPnl);
+      return {
+        dailyLossPct: Math.max(0, (-effectiveTodayPnl / baseEq) * 100),
+        weeklyLossPct: Math.max(
+          0,
+          (-Math.min(effectiveTodayPnl, ledgerWindow.weeklyTradingPnl) / baseEq) * 100
+        ),
+      };
+    }
+
+    const todayPrefix = nowIso.slice(0, 10);
     const weekCutoffMs = nowMs - 7 * 86_400_000;
     const envAcc = this.store.state.accounts.find((a) => a.environment === environment);
     const hasMultiSubs = (envAcc?.subAccounts?.length ?? 0) > 1;
@@ -1413,12 +1813,17 @@ export class RiskAndOmsEngine {
         const priorCmd = state.orders.find((o) => o.commandId === existingId);
         if (priorCmd) return priorCmd;
       }
+      const inFlight = this.inFlightOrderIdempotency.get(effIdempotencyKey);
+      if (inFlight) {
+        return await inFlight;
+      }
     }
 
-    const preflight = await this.evaluatePreflight(req);
-    if (preflight.decision !== 'APPROVE') {
-      throw new Error(preflight.reasons[0] || 'Central Risk Preflight rejected order');
-    }
+    const executeSubmission = async (): Promise<OrderCommand> => {
+      const preflight = await this.evaluatePreflight(req);
+      if (preflight.decision !== 'APPROVE') {
+        throw new Error(preflight.reasons[0] || 'Central Risk Preflight rejected order');
+      }
 
     const account = this.resolveTargetAccount(req.environment, req.accountId)!;
     const inst = state.instruments.find((i) => i.instrumentId === req.instrumentId)!;
@@ -1553,6 +1958,56 @@ export class RiskAndOmsEngine {
         } catch {
           // Broker deal already ACCEPTED; follow-up reconcile refreshes balances
         }
+        const reconciledPos = state.positions.find(
+          (p) => p.dealId === positionDealId && p.status === 'OPEN'
+        );
+        if (reconciledPos) {
+          try {
+            postOpenMarginEncumbranceBatch(state, {
+              environment: req.environment,
+              accountId: req.accountId,
+              dealId: reconciledPos.dealId,
+              positionId: reconciledPos.positionId,
+              brokerEpic: inst.brokerEpic,
+              marginUsd: reconciledPos.marginUsed,
+              commissionUsd: reconciledPos.commissionPaid ?? 0,
+              currency: account.currency,
+            });
+            const hasDossier = state.tradeDossiers?.some(
+              (d) => d.positionId === reconciledPos.positionId || d.dealId === reconciledPos.dealId
+            );
+            if (!hasDossier && req.origin !== 'AI_AGENT') {
+              createTradeDossier(state, {
+                positionId: reconciledPos.positionId,
+                dealId: reconciledPos.dealId,
+                environment: req.environment,
+                accountId: req.accountId,
+                brokerEpic: inst.brokerEpic,
+                direction: req.direction,
+                origin: req.origin,
+                skillId: req.strategyId ?? (req.origin === 'MANUAL' ? 'manual_ticket' : 'strategy'),
+                requestedSize: confirmedSize,
+                executedPrice: reconciledPos.entryPrice,
+                stopLoss: reconciledPos.stopLoss,
+                takeProfit: reconciledPos.takeProfit,
+                entrySpreadPips: calculatePipsBetweenPrices(
+                  inst.brokerEpic,
+                  preflight.executablePrice,
+                  preflight.executablePrice + (this.marketFeed.getQuote(req.environment, inst.brokerEpic)?.spread ?? 0),
+                  'BUY'
+                ),
+                entryRationale: `${req.origin} execution via RiskWarden (${preflight.checks.length} checks PASS).`,
+                riskChecksSummary: preflight.checks.map((c) => ({
+                  name: c.label,
+                  status: c.status,
+                  detail: c.detail,
+                })),
+              });
+            }
+          } catch {
+            // Non-fatal if GL batch/dossier already present
+          }
+        }
       } else if (confirm.dealStatus === 'REJECTED') {
         command.state = 'REJECTED';
         command.rejectReason = confirm.reason ?? confirm.status ?? 'Rejected by broker';
@@ -1633,8 +2088,21 @@ export class RiskAndOmsEngine {
       message: `${command.size} units @ ${command.executedPrice ?? command.requestedPrice} (${command.brokerResponseSummary})`,
     });
 
-    this.store.save();
-    return command;
+      this.store.save();
+      return command;
+    };
+
+    const pending = executeSubmission();
+    if (effIdempotencyKey) {
+      this.inFlightOrderIdempotency.set(effIdempotencyKey, pending);
+    }
+    try {
+      return await pending;
+    } finally {
+      if (effIdempotencyKey) {
+        this.inFlightOrderIdempotency.delete(effIdempotencyKey);
+      }
+    }
   }
 
   public async reconcileUnknownOrder(commandId: string, actor: string): Promise<OrderCommand> {
@@ -1699,13 +2167,61 @@ export class RiskAndOmsEngine {
   }
 
   /**
-   * Risk-reducing close operation: precedes entry limits and persists CLOSE_PENDING
-   * outbox state prior to invoking the broker adapter.
+   * Risk-reducing close operation: precedes entry limits, enforces per-position concurrency locks
+   * and durable idempotency, persists CLOSE_PENDING outbox state prior to adapter dispatch, and
+   * never fabricates close prices or realized P&L when confirmation is pending/ambiguous/unavailable.
    */
-  public async closePosition(positionId: string, actor: string): Promise<Position> {
+  public async closePosition(
+    positionId: string,
+    actor: string,
+    options?: { idempotencyKey?: string }
+  ): Promise<Position> {
+    const idempKey = options?.idempotencyKey;
+    if (idempKey) {
+      const existingRec = this.store.state.positionIdempotencyRecords?.[idempKey];
+      if (existingRec) {
+        const cachedPos = this.store.state.positions.find(
+          (p) => p.positionId === existingRec.positionId
+        );
+        if (cachedPos) return cachedPos;
+      }
+      const inFlight = this.inFlightPositionIdempotency.get(idempKey);
+      if (inFlight) return (await inFlight) as Position;
+    }
+
+    const run = async () =>
+      this.withPositionLock(positionId, 'CLOSE_POSITION', () =>
+        this.executeClosePositionUnlocked(positionId, actor, idempKey)
+      );
+
+    if (idempKey) {
+      const p = run();
+      this.inFlightPositionIdempotency.set(idempKey, p);
+      try {
+        return await p;
+      } finally {
+        this.inFlightPositionIdempotency.delete(idempKey);
+      }
+    }
+    return run();
+  }
+
+  private async executeClosePositionUnlocked(
+    positionId: string,
+    actor: string,
+    idempotencyKey?: string
+  ): Promise<Position> {
     const pos = this.store.state.positions.find((p) => p.positionId === positionId);
     if (!pos) throw new Error('Position not found');
     if (pos.status === 'CLOSED') return pos;
+    if (
+      pos.reconciliationStatus === 'RECONCILIATION_REQUIRED' ||
+      pos.reconciliationStatus === 'CLOSE_PENDING'
+    ) {
+      throw new Error(
+        `Position ${pos.dealId} already has an unconfirmed close awaiting broker reconciliation`
+      );
+    }
 
     const adapter = this.getAdapter(pos.environment);
     if (!adapter.hasActiveSession(pos.environment)) {
@@ -1715,8 +2231,8 @@ export class RiskAndOmsEngine {
     const nowIso = new Date().toISOString();
     const outboxEntry: OutboxCommandRecord = {
       outboxId: `obx-${crypto.randomBytes(4).toString('hex')}`,
-      commandId: `close-${pos.positionId}`,
-      idempotencyKey: `close-${pos.positionId}-${pos.dealId}`,
+      commandId: `close-${pos.positionId}-${Date.now()}`,
+      idempotencyKey: idempotencyKey ?? `close-${pos.positionId}-${pos.dealId}-${Date.now()}`,
       environment: pos.environment,
       accountId: pos.accountId,
       operation: 'CLOSE_POSITION',
@@ -1729,33 +2245,150 @@ export class RiskAndOmsEngine {
     };
     if (!this.store.state.outboxCommands) this.store.state.outboxCommands = [];
     this.store.state.outboxCommands.unshift(outboxEntry);
+    pos.reconciliationStatus = 'CLOSE_PENDING';
+    pos.pendingCloseOutboxId = outboxEntry.outboxId;
     this.store.save();
 
     outboxEntry.status = 'DISPATCHED';
     outboxEntry.updatedAt = new Date().toISOString();
 
-    let closePrice = pos.direction === 'BUY' ? pos.currentBid : pos.currentAsk;
+    let dealRef: string | undefined;
     try {
       const res = await adapter.closePosition(pos.environment, pos.dealId, pos.accountId);
-      if (res.dealReference) {
-        try {
-          const confirm = await adapter.getConfirmation(pos.environment, res.dealReference);
-          if (typeof confirm.level === 'number') {
-            closePrice = confirm.level;
-          }
-        } catch {
-          // Proceed with latest mark price & reconcile
-        }
+      dealRef = res.dealReference;
+      if (dealRef) {
+        outboxEntry.payload.dealReference = dealRef;
       }
-      outboxEntry.status = 'CONFIRMED';
-      outboxEntry.updatedAt = new Date().toISOString();
     } catch (err) {
       outboxEntry.status = 'RECONCILIATION_REQUIRED';
       outboxEntry.lastError = err instanceof Error ? err.message : 'Close dispatch error';
       outboxEntry.updatedAt = new Date().toISOString();
+      pos.reconciliationStatus = 'RECONCILIATION_REQUIRED';
+      this.store.state.incidents.unshift({
+        incidentId: `inc-${crypto.randomBytes(4).toString('hex')}`,
+        severity: 'HIGH',
+        status: 'OPEN',
+        environment: pos.environment,
+        title: `Close Dispatch Unconfirmed: ${pos.brokerEpic} (${pos.dealId})`,
+        summary: `${outboxEntry.lastError}; position retained OPEN as RECONCILIATION_REQUIRED without fabricating close price`,
+        blocksNewEntries: false,
+        owner: actor,
+        createdAt: new Date().toISOString(),
+        resolvedAt: null,
+      });
       this.store.save();
       throw err;
     }
+
+    if (!dealRef) {
+      outboxEntry.status = 'RECONCILIATION_REQUIRED';
+      outboxEntry.lastError = 'Broker close response omitted dealReference; reconciliation required';
+      outboxEntry.updatedAt = new Date().toISOString();
+      pos.reconciliationStatus = 'RECONCILIATION_REQUIRED';
+      this.store.state.incidents.unshift({
+        incidentId: `inc-${crypto.randomBytes(4).toString('hex')}`,
+        severity: 'HIGH',
+        status: 'OPEN',
+        environment: pos.environment,
+        title: `Close Reconciliation Required: ${pos.brokerEpic} (${pos.dealId})`,
+        summary: outboxEntry.lastError,
+        blocksNewEntries: false,
+        owner: actor,
+        createdAt: new Date().toISOString(),
+        resolvedAt: null,
+      });
+      this.store.save();
+      return pos;
+    }
+
+    let confirm: { dealStatus?: string; level?: number; reason?: string; status?: string };
+    try {
+      confirm = await adapter.getConfirmation(pos.environment, dealRef, 4);
+    } catch (err) {
+      outboxEntry.status = 'RECONCILIATION_REQUIRED';
+      outboxEntry.lastError =
+        err instanceof Error ? err.message : 'Close confirmation lookup unavailable';
+      outboxEntry.updatedAt = new Date().toISOString();
+      pos.reconciliationStatus = 'RECONCILIATION_REQUIRED';
+      this.store.state.incidents.unshift({
+        incidentId: `inc-${crypto.randomBytes(4).toString('hex')}`,
+        severity: 'HIGH',
+        status: 'OPEN',
+        environment: pos.environment,
+        title: `Close Confirmation Pending: ${pos.brokerEpic} (${pos.dealId})`,
+        summary: `Confirmation lookup inconclusive (${outboxEntry.lastError}); position preserved OPEN as RECONCILIATION_REQUIRED without fabricated close price`,
+        blocksNewEntries: false,
+        owner: actor,
+        createdAt: new Date().toISOString(),
+        resolvedAt: null,
+      });
+      this.store.appendAudit({
+        actor,
+        domain: 'OMS',
+        environment: pos.environment,
+        action: 'POSITION_CLOSE_RECONCILIATION_REQUIRED',
+        correlationId: pos.dealId,
+        summary: `Close confirmation inconclusive for ${pos.brokerEpic} (${dealRef}): ${outboxEntry.lastError}`,
+      });
+      this.store.save();
+      return pos;
+    }
+
+    if (confirm.dealStatus === 'REJECTED') {
+      const rejectMsg = confirm.reason ?? confirm.status ?? 'Broker rejected close request';
+      outboxEntry.status = 'FAILED';
+      outboxEntry.lastError = rejectMsg;
+      outboxEntry.updatedAt = new Date().toISOString();
+      pos.reconciliationStatus = 'CONFIRMED';
+      pos.pendingCloseOutboxId = null;
+      this.store.appendAudit({
+        actor,
+        domain: 'OMS',
+        environment: pos.environment,
+        action: 'POSITION_CLOSE_REJECTED',
+        correlationId: pos.dealId,
+        summary: `Close rejected for ${pos.brokerEpic} (${pos.dealId}): ${rejectMsg}`,
+      });
+      this.store.save();
+      throw new Error(rejectMsg);
+    }
+
+    if (confirm.dealStatus !== 'ACCEPTED' || typeof confirm.level !== 'number' || !Number.isFinite(confirm.level)) {
+      outboxEntry.status = 'RECONCILIATION_REQUIRED';
+      outboxEntry.lastError =
+        confirm.dealStatus !== 'ACCEPTED'
+          ? `Non-terminal broker close confirmation status "${confirm.dealStatus || 'PENDING'}"`
+          : 'Broker close ACCEPTED confirmation omitted executed fill level; awaiting reconciliation';
+      outboxEntry.updatedAt = new Date().toISOString();
+      pos.reconciliationStatus = 'RECONCILIATION_REQUIRED';
+      this.store.state.incidents.unshift({
+        incidentId: `inc-${crypto.randomBytes(4).toString('hex')}`,
+        severity: 'HIGH',
+        status: 'OPEN',
+        environment: pos.environment,
+        title: `Close Confirmation Pending: ${pos.brokerEpic} (${pos.dealId})`,
+        summary: `${outboxEntry.lastError}; position retained OPEN until broker account reconciliation confirms settlement`,
+        blocksNewEntries: false,
+        owner: actor,
+        createdAt: new Date().toISOString(),
+        resolvedAt: null,
+      });
+      this.store.appendAudit({
+        actor,
+        domain: 'OMS',
+        environment: pos.environment,
+        action: 'POSITION_CLOSE_RECONCILIATION_REQUIRED',
+        correlationId: pos.dealId,
+        summary: `${pos.brokerEpic} (${pos.dealId}): ${outboxEntry.lastError}`,
+      });
+      this.store.save();
+      return pos;
+    }
+
+    const closePrice = confirm.level;
+    outboxEntry.status = 'CONFIRMED';
+    outboxEntry.lastError = null;
+    outboxEntry.updatedAt = new Date().toISOString();
 
     const inst = this.store.state.instruments.find((i) => i.brokerEpic === pos.brokerEpic);
     const contractSize = inst?.spec.contractSize ?? 1;
@@ -1766,17 +2399,86 @@ export class RiskAndOmsEngine {
       acc?.currency ?? 'USD',
       envQuotes
     );
-    const realized =
+    const realizedLeg =
       (pos.direction === 'BUY'
         ? (closePrice - pos.entryPrice) * pos.size * contractSize
         : (pos.entryPrice - closePrice) * pos.size * contractSize) * rate;
+    const totalRealized = Number((realizedLeg + (pos.realizedPartialPnl ?? 0)).toFixed(2));
 
+    updatePositionExcursionTelemetry(pos, closePrice);
     pos.status = 'CLOSED';
+    pos.reconciliationStatus = 'CONFIRMED';
+    pos.pendingCloseOutboxId = null;
     pos.closePrice = closePrice;
-    pos.realizedPnl = Number(realized.toFixed(2));
+    pos.realizedPnl = totalRealized;
     pos.unrealizedPnl = 0;
     pos.closedAt = new Date().toISOString();
     pos.lastReconciledAt = pos.closedAt;
+
+    if (idempotencyKey) {
+      if (!this.store.state.positionIdempotencyRecords) {
+        this.store.state.positionIdempotencyRecords = {};
+      }
+      this.store.state.positionIdempotencyRecords[idempotencyKey] = {
+        positionId: pos.positionId,
+        operation: 'CLOSE',
+        closedSize: pos.size,
+        closedFull: true,
+        resolvedAt: pos.closedAt,
+      };
+    }
+
+    if (pos.environment !== 'PAPER') {
+      appendLedgerTransaction(this.store.state, {
+        externalRef: `oms-close-${pos.dealId}-${pos.closedAt}`,
+        environment: pos.environment,
+        accountId: pos.accountId,
+        brokerEpic: pos.brokerEpic,
+        dealId: pos.dealId,
+        positionId: pos.positionId,
+        type: 'TRADE_CLOSE',
+        size: pos.size,
+        price: closePrice,
+        grossAmount: Number(realizedLeg.toFixed(2)),
+        commission: 0,
+        financing: 0,
+        netAmount: Number(realizedLeg.toFixed(2)),
+        currency: acc?.currency ?? 'USD',
+        executedAt: pos.closedAt,
+        source: 'CAPITAL_COM',
+        note: `Provisional close ${pos.direction} ${pos.size} ${pos.brokerEpic} @ ${closePrice}`,
+      });
+    }
+
+    try {
+      postCloseSettlementBatch(this.store.state, {
+        environment: pos.environment,
+        accountId: pos.accountId,
+        dealId: pos.dealId,
+        positionId: pos.positionId,
+        brokerEpic: pos.brokerEpic,
+        releasedMarginUsd: pos.marginUsed,
+        realizedPnlUsd: Number(realizedLeg.toFixed(2)),
+        swapUsd: pos.financingCost ?? 0,
+        commissionUsd: pos.commissionPaid ?? 0,
+        currency: acc?.currency ?? 'USD',
+        externalRefSuffix: 'oms-close',
+      });
+      const realizedPips = calculatePipsBetweenPrices(
+        pos.brokerEpic,
+        pos.entryPrice,
+        closePrice,
+        pos.direction
+      );
+      closeTradeDossier(this.store.state, {
+        positionId: pos.positionId,
+        realizedPnlUsd: totalRealized,
+        realizedPips,
+        closeReason: `${actor} Direct Close`,
+      });
+    } catch {
+      // Non-fatal if GL batch already recorded
+    }
 
     await this.reconcileBrokerState(pos.environment);
 
@@ -1786,242 +2488,596 @@ export class RiskAndOmsEngine {
       environment: pos.environment,
       action: 'POSITION_CLOSED',
       correlationId: pos.dealId,
-      summary: `Closed ${pos.direction} ${pos.size} ${pos.brokerEpic} @ ${closePrice} on ${pos.environment}`,
+      summary: `Confirmed close ${pos.direction} ${pos.size} ${pos.brokerEpic} @ ${closePrice} on ${pos.environment} (Realized ${totalRealized >= 0 ? '+' : ''}$${totalRealized.toFixed(2)})`,
     });
     this.store.pushNotification({
       category: 'POSITION',
       severity: 'INFO',
       environment: pos.environment,
       title: `Position Closed: ${pos.brokerEpic}`,
-      message: `Closed @ ${closePrice} on ${pos.environment}`,
+      message: `Confirmed closed @ ${closePrice} on ${pos.environment}`,
     });
     this.store.save();
     return pos;
   }
 
   /**
-   * Risk-reducing partial close operation: precedes new-entry limits (permitted even when
-   * emergency new-entry halt or daily loss caps are active), quantizes close size to broker
-   * increments, rolls tiny remainders cleanly to full close, and refuses accidental opposing
-   * hedging legs when Capital.com hedgingMode is enabled.
+   * Risk-reducing partial close operation: precedes new-entry limits, enforces per-position
+   * locking & durable idempotency, requires terminal ACCEPTED broker confirmation, verifies
+   * post-close netting size reduction (guarding against unintended hedging legs), and refuses
+   * opposing market orders when hedgingMode is enabled.
    */
   public async partialClosePosition(
     positionId: string,
-    options: { closeFraction?: number; closeSize?: number; allowFullFallback?: boolean },
+    options: {
+      closeFraction?: number;
+      closeSize?: number;
+      allowFullFallback?: boolean;
+      idempotencyKey?: string;
+    },
     actor: string
   ): Promise<{ position: Position; closedSize: number; closedFull: boolean }> {
-    const pos = this.store.state.positions.find((p) => p.positionId === positionId);
-    if (!pos) throw new Error('Position not found');
-    if (pos.status === 'CLOSED') {
-      return { position: pos, closedSize: 0, closedFull: true };
-    }
-
-    const adapter = this.getAdapter(pos.environment);
-    if (!adapter.hasActiveSession(pos.environment)) {
-      throw new Error(`${pos.environment} session inactive — cannot partially close position`);
-    }
-
-    const inst = this.store.state.instruments.find(
-      (i) => i.instrumentId === pos.instrumentId || i.brokerEpic === pos.brokerEpic
-    );
-    if (inst && inst.marketStatus !== 'TRADEABLE') {
-      throw new Error(
-        `${pos.brokerEpic} market status is ${inst.marketStatus}; partial close requires TRADEABLE status`
-      );
-    }
-    const quote = this.marketFeed.getQuote(pos.environment, pos.brokerEpic);
-    if (quote && quote.quality !== 'VALID') {
-      throw new Error(
-        `Quote quality for ${pos.brokerEpic} is ${quote.quality}; partial close blocked on degraded quote`
-      );
-    }
-
-    const minDealSize = inst?.spec.minDealSize ?? 0.01;
-    const sizeIncrement = inst?.spec.sizeIncrement ?? 0.01;
-    const rawFraction =
-      typeof options.closeSize === 'number' && options.closeSize > 0
-        ? options.closeSize / Math.max(pos.size, 1e-8)
-        : options.closeFraction ?? 0.5;
-
-    const quant = quantizePartialCloseSize({
-      openSize: pos.size,
-      closeFraction: rawFraction,
-      minDealSize,
-      sizeIncrement,
-    });
-
-    if (quant.convertedToFullClose) {
-      const closedPos = await this.closePosition(positionId, actor);
-      return { position: closedPos, closedSize: pos.size, closedFull: true };
-    }
-
-    const closedSize = quant.closeSize;
-
-    // Capital.com REST API closes positions fully via DELETE /positions/{dealId}; partial reduction
-    // works via opposing market order ONLY on netting accounts (hedgingMode === false).
-    if (pos.environment !== 'PAPER') {
-      const prefs = this.capitalAdapter.getCachedPreferences(pos.environment);
-      if (prefs?.hedgingMode) {
-        if (options.allowFullFallback) {
-          const closedPos = await this.closePosition(positionId, actor);
-          return { position: closedPos, closedSize: pos.size, closedFull: true };
-        }
-        throw new Error(
-          'Hedging mode active on broker account; use full Close or Trail SL instead of opposing partial order'
+    const idempKey = options.idempotencyKey;
+    if (idempKey) {
+      const existingRec = this.store.state.positionIdempotencyRecords?.[idempKey];
+      if (existingRec) {
+        const cachedPos = this.store.state.positions.find(
+          (p) => p.positionId === existingRec.positionId
         );
+        if (cachedPos) {
+          return {
+            position: cachedPos,
+            closedSize: existingRec.closedSize ?? 0,
+            closedFull: Boolean(existingRec.closedFull || cachedPos.status === 'CLOSED'),
+          };
+        }
+      }
+      const inFlight = this.inFlightPositionIdempotency.get(idempKey);
+      if (inFlight) {
+        return (await inFlight) as { position: Position; closedSize: number; closedFull: boolean };
       }
     }
 
-    const nowIso = new Date().toISOString();
-    const outboxEntry: OutboxCommandRecord = {
-      outboxId: `obx-${crypto.randomBytes(4).toString('hex')}`,
-      commandId: `pclose-${pos.positionId}-${Date.now()}`,
-      idempotencyKey: `pclose-${pos.positionId}-${pos.dealId}-${closedSize}-${Math.floor(Date.now() / 5000)}`,
-      environment: pos.environment,
-      accountId: pos.accountId,
-      operation: 'PARTIAL_CLOSE_POSITION',
-      payload: {
-        dealId: pos.dealId,
-        epic: pos.brokerEpic,
-        closeSize: closedSize,
-        remainingTarget: Number((pos.size - closedSize).toFixed(6)),
-      },
-      status: 'PENDING_DISPATCH',
-      attempts: 1,
-      lastError: null,
-      createdAt: nowIso,
-      updatedAt: nowIso,
-    };
-    if (!this.store.state.outboxCommands) this.store.state.outboxCommands = [];
-    this.store.state.outboxCommands.unshift(outboxEntry);
-    this.store.save();
+    const run = async () =>
+      this.withPositionLock(positionId, 'PARTIAL_CLOSE', async () => {
+        const pos = this.store.state.positions.find((p) => p.positionId === positionId);
+        if (!pos) throw new Error('Position not found');
+        if (pos.status === 'CLOSED') {
+          return { position: pos, closedSize: 0, closedFull: true };
+        }
+        if (
+          pos.reconciliationStatus === 'RECONCILIATION_REQUIRED' ||
+          pos.reconciliationStatus === 'CLOSE_PENDING' ||
+          pos.reconciliationStatus === 'PARTIAL_CLOSE_PENDING'
+        ) {
+          throw new Error(
+            `Position ${pos.dealId} is awaiting reconciliation (${pos.reconciliationStatus}); resolve before partial close`
+          );
+        }
 
-    outboxEntry.status = 'DISPATCHED';
-    outboxEntry.updatedAt = new Date().toISOString();
+        const adapter = this.getAdapter(pos.environment);
+        if (!adapter.hasActiveSession(pos.environment)) {
+          throw new Error(`${pos.environment} session inactive — cannot partially close position`);
+        }
 
-    let closedFull = false;
-    try {
-      if (pos.environment === 'PAPER') {
-        const res = await this.paperAdapter.partialClosePosition(
-          'PAPER',
-          pos.dealId,
-          closedSize,
-          pos.accountId
+        const inst = this.store.state.instruments.find(
+          (i) => i.instrumentId === pos.instrumentId || i.brokerEpic === pos.brokerEpic
         );
-        closedFull = res.closedFull;
-      } else {
-        const oppositeDir = pos.direction === 'BUY' ? 'SELL' : 'BUY';
-        const submitRes = await adapter.submitOrder(
-          pos.environment,
-          {
+        if (inst && inst.marketStatus !== 'TRADEABLE') {
+          throw new Error(
+            `${pos.brokerEpic} market status is ${inst.marketStatus}; partial close requires TRADEABLE status`
+          );
+        }
+        const quote = this.marketFeed.getQuote(pos.environment, pos.brokerEpic);
+        if (quote && quote.quality !== 'VALID') {
+          throw new Error(
+            `Quote quality for ${pos.brokerEpic} is ${quote.quality}; partial close blocked on degraded quote`
+          );
+        }
+
+        const minDealSize = inst?.spec.minDealSize ?? 0.01;
+        const sizeIncrement = inst?.spec.sizeIncrement ?? 0.01;
+        const rawFraction =
+          typeof options.closeSize === 'number' && options.closeSize > 0
+            ? options.closeSize / Math.max(pos.size, 1e-8)
+            : options.closeFraction ?? 0.5;
+
+        const quant = quantizePartialCloseSize({
+          openSize: pos.size,
+          closeFraction: rawFraction,
+          minDealSize,
+          sizeIncrement,
+        });
+
+        if (quant.convertedToFullClose) {
+          const sizeBefore = pos.size;
+          const closedPos = await this.executeClosePositionUnlocked(
+            positionId,
+            actor,
+            idempKey
+          );
+          return {
+            position: closedPos,
+            closedSize: closedPos.status === 'CLOSED' ? sizeBefore : 0,
+            closedFull: closedPos.status === 'CLOSED',
+          };
+        }
+
+        let closedSize = quant.closeSize;
+
+        // Capital.com REST API closes positions fully via DELETE /positions/{dealId}; partial reduction
+        // works via opposing market order ONLY on netting accounts (hedgingMode === false).
+        if (pos.environment !== 'PAPER') {
+          let prefs = this.capitalAdapter.getCachedPreferences(pos.environment);
+          if (!prefs && typeof this.capitalAdapter.fetchAccountPreferences === 'function') {
+            prefs = await this.capitalAdapter.fetchAccountPreferences(pos.environment).catch(() => null);
+          }
+          if (prefs?.hedgingMode) {
+            if (options.allowFullFallback) {
+              const sizeBefore = pos.size;
+              const closedPos = await this.executeClosePositionUnlocked(
+                positionId,
+                actor,
+                idempKey
+              );
+              return {
+                position: closedPos,
+                closedSize: closedPos.status === 'CLOSED' ? sizeBefore : 0,
+                closedFull: closedPos.status === 'CLOSED',
+              };
+            }
+            throw new Error(
+              'Hedging mode active on broker account; use full Close or Trail SL instead of opposing partial order'
+            );
+          }
+        }
+
+        const sizeBefore = pos.size;
+        const nowIso = new Date().toISOString();
+        const outboxEntry: OutboxCommandRecord = {
+          outboxId: `obx-${crypto.randomBytes(4).toString('hex')}`,
+          commandId: `pclose-${pos.positionId}-${Date.now()}`,
+          idempotencyKey:
+            idempKey ?? `pclose-${pos.positionId}-${pos.dealId}-${closedSize}-${Date.now()}`,
+          environment: pos.environment,
+          accountId: pos.accountId,
+          operation: 'PARTIAL_CLOSE_POSITION',
+          payload: {
+            dealId: pos.dealId,
             epic: pos.brokerEpic,
-            direction: oppositeDir,
-            size: closedSize,
-            orderType: 'MARKET',
+            closeSize: closedSize,
+            sizeBefore,
+            remainingTarget: Number((pos.size - closedSize).toFixed(6)),
           },
-          pos.accountId
-        );
-        const confirm = await adapter.getConfirmation(
-          pos.environment,
-          submitRes.dealReference,
-          4
-        );
-        if (confirm.dealStatus === 'REJECTED') {
-          throw new Error(confirm.reason ?? confirm.status ?? 'Broker rejected partial close order');
+          status: 'PENDING_DISPATCH',
+          attempts: 1,
+          lastError: null,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        };
+        if (!this.store.state.outboxCommands) this.store.state.outboxCommands = [];
+        this.store.state.outboxCommands.unshift(outboxEntry);
+        pos.reconciliationStatus = 'PARTIAL_CLOSE_PENDING';
+        pos.pendingCloseOutboxId = outboxEntry.outboxId;
+        this.store.save();
+
+        outboxEntry.status = 'DISPATCHED';
+        outboxEntry.updatedAt = new Date().toISOString();
+
+        let closedFull = false;
+        let confirmLevel: number | undefined;
+        try {
+          if (pos.environment === 'PAPER') {
+            const res = await this.paperAdapter.partialClosePosition(
+              'PAPER',
+              pos.dealId,
+              closedSize,
+              pos.accountId
+            );
+            closedFull = res.closedFull;
+            outboxEntry.payload.dealReference = res.dealReference;
+            const pConfirm = await this.paperAdapter.getConfirmation('PAPER', res.dealReference);
+            confirmLevel = pConfirm.level;
+          } else {
+            const oppositeDir = pos.direction === 'BUY' ? 'SELL' : 'BUY';
+            const sameEnvOppositeBefore = new Set(
+              this.store.state.positions
+                .filter(
+                  (p) =>
+                    p.environment === pos.environment &&
+                    p.accountId === pos.accountId &&
+                    p.brokerEpic === pos.brokerEpic &&
+                    p.direction === oppositeDir &&
+                    p.status === 'OPEN'
+                )
+                .map((p) => p.dealId)
+            );
+
+            const submitRes = await adapter.submitOrder(
+              pos.environment,
+              {
+                epic: pos.brokerEpic,
+                direction: oppositeDir,
+                size: closedSize,
+                orderType: 'MARKET',
+              },
+              pos.accountId
+            );
+            outboxEntry.payload.dealReference = submitRes.dealReference;
+
+            const confirm = await adapter.getConfirmation(
+              pos.environment,
+              submitRes.dealReference,
+              4
+            );
+            if (confirm.dealStatus === 'REJECTED') {
+              const rejectMsg =
+                confirm.reason ?? confirm.status ?? 'Broker rejected partial close order';
+              outboxEntry.status = 'FAILED';
+              outboxEntry.lastError = rejectMsg;
+              outboxEntry.updatedAt = new Date().toISOString();
+              pos.reconciliationStatus = 'CONFIRMED';
+              pos.pendingCloseOutboxId = null;
+              this.store.save();
+              throw new Error(rejectMsg);
+            }
+            if (confirm.dealStatus !== 'ACCEPTED') {
+              throw new Error(
+                `Partial close confirmation status "${confirm.dealStatus || 'PENDING'}"; awaiting broker reconciliation`
+              );
+            }
+            if (typeof confirm.size === 'number' && Number.isFinite(confirm.size) && confirm.size > 0) {
+              closedSize = confirm.size;
+            }
+            confirmLevel = confirm.level;
+
+            await this.reconcileBrokerState(pos.environment);
+
+            const updatedAfterBroker = this.store.state.positions.find(
+              (p) => p.positionId === positionId
+            );
+            const unexpectedOpposing = this.store.state.positions.find(
+              (p) =>
+                p.environment === pos.environment &&
+                p.accountId === pos.accountId &&
+                p.brokerEpic === pos.brokerEpic &&
+                p.direction === oppositeDir &&
+                p.status === 'OPEN' &&
+                !sameEnvOppositeBefore.has(p.dealId)
+            );
+            const reducedActually =
+              !updatedAfterBroker ||
+              updatedAfterBroker.status === 'CLOSED' ||
+              updatedAfterBroker.size < sizeBefore - 1e-6;
+            if (unexpectedOpposing && !reducedActually) {
+              outboxEntry.status = 'RECONCILIATION_REQUIRED';
+              outboxEntry.lastError = `Netting anomaly: opposing ${oppositeDir} leg (${unexpectedOpposing.dealId}) opened instead of reducing ${pos.dealId}`;
+              outboxEntry.updatedAt = new Date().toISOString();
+              const currentPos = this.store.state.positions.find((p) => p.positionId === positionId);
+              if (currentPos) currentPos.reconciliationStatus = 'RECONCILIATION_REQUIRED';
+              pos.reconciliationStatus = 'RECONCILIATION_REQUIRED';
+              this.store.state.incidents.unshift({
+                incidentId: `inc-${crypto.randomBytes(4).toString('hex')}`,
+                severity: 'CRITICAL',
+                status: 'OPEN',
+                environment: pos.environment,
+                title: `Partial Close Netting Anomaly: ${pos.brokerEpic} (${pos.dealId})`,
+                summary: outboxEntry.lastError,
+                blocksNewEntries: false,
+                owner: actor,
+                createdAt: new Date().toISOString(),
+                resolvedAt: null,
+              });
+              this.store.save();
+              throw new Error(outboxEntry.lastError);
+            }
+            if (updatedAfterBroker && updatedAfterBroker.status === 'OPEN') {
+              const actualReduced = Number(Math.max(0, sizeBefore - updatedAfterBroker.size).toFixed(6));
+              if (actualReduced > 0) {
+                closedSize = actualReduced;
+              }
+            } else {
+              closedFull = true;
+            }
+          }
+          outboxEntry.status = 'CONFIRMED';
+          outboxEntry.lastError = null;
+          outboxEntry.updatedAt = new Date().toISOString();
+        } catch (err) {
+          if (outboxEntry.status !== 'FAILED') {
+            const errMsg = err instanceof Error ? err.message : 'Partial close dispatch error';
+            const alreadyLoggedAnomaly = outboxEntry.status === 'RECONCILIATION_REQUIRED' && errMsg.startsWith('Netting anomaly');
+            outboxEntry.status = 'RECONCILIATION_REQUIRED';
+            outboxEntry.lastError = errMsg;
+            outboxEntry.updatedAt = new Date().toISOString();
+            const currentPos = this.store.state.positions.find((p) => p.positionId === positionId);
+            if (currentPos) currentPos.reconciliationStatus = 'RECONCILIATION_REQUIRED';
+            pos.reconciliationStatus = 'RECONCILIATION_REQUIRED';
+            if (!alreadyLoggedAnomaly) {
+              this.store.state.incidents.unshift({
+                incidentId: `inc-${crypto.randomBytes(4).toString('hex')}`,
+                severity: 'HIGH',
+                status: 'OPEN',
+                environment: pos.environment,
+                title: `Partial Close Reconciliation Required: ${pos.brokerEpic} (${pos.dealId})`,
+                summary: outboxEntry.lastError,
+                blocksNewEntries: false,
+                owner: actor,
+                createdAt: new Date().toISOString(),
+                resolvedAt: null,
+              });
+            }
+            this.store.save();
+          }
+          throw err;
         }
+
+        if (pos.environment === 'PAPER') {
+          await this.reconcileBrokerState(pos.environment);
+          try {
+            const pRatio = closedSize / Math.max(sizeBefore, 1e-8);
+            const acc = this.resolveTargetAccount(pos.environment, pos.accountId);
+            const estMarginReleased = Number((pos.marginUsed * pRatio).toFixed(2));
+            const exitP = confirmLevel ?? pos.currentBid ?? pos.entryPrice;
+            const rate = getQuoteToAccountRate(
+              inst?.quoteCurrency ?? acc?.currency ?? 'USD',
+              acc?.currency ?? 'USD',
+              this.marketFeed.getAllQuotes('PAPER')
+            );
+            const legPnl =
+              (pos.direction === 'BUY'
+                ? (exitP - pos.entryPrice) * closedSize * (inst?.spec.contractSize ?? 1)
+                : (pos.entryPrice - exitP) * closedSize * (inst?.spec.contractSize ?? 1)) *
+              rate;
+            postCloseSettlementBatch(this.store.state, {
+              environment: pos.environment,
+              accountId: pos.accountId,
+              dealId: pos.dealId,
+              positionId: pos.positionId,
+              brokerEpic: pos.brokerEpic,
+              releasedMarginUsd: estMarginReleased,
+              realizedPnlUsd: Number(legPnl.toFixed(2)),
+              currency: acc?.currency ?? 'USD',
+              isPartial: true,
+              externalRefSuffix: `paper-${Date.now()}`,
+            });
+          } catch {
+            // Non-fatal
+          }
+        } else if (typeof confirmLevel === 'number' && Number.isFinite(confirmLevel)) {
+          const surviving = this.store.state.positions.find((p) => p.positionId === positionId);
+          if (surviving && surviving.status === 'OPEN') {
+            const acc = this.resolveTargetAccount(pos.environment, pos.accountId);
+            const envQuotes = this.marketFeed.getAllQuotes(pos.environment);
+            const rate = getQuoteToAccountRate(
+              inst?.quoteCurrency ?? acc?.currency ?? 'USD',
+              acc?.currency ?? 'USD',
+              envQuotes
+            );
+            const legPnl =
+              (surviving.direction === 'BUY'
+                ? (confirmLevel - surviving.entryPrice) * closedSize * (inst?.spec.contractSize ?? 1)
+                : (surviving.entryPrice - confirmLevel) * closedSize * (inst?.spec.contractSize ?? 1)) *
+              rate;
+            surviving.realizedPartialPnl = Number(
+              ((surviving.realizedPartialPnl ?? 0) + legPnl).toFixed(2)
+            );
+            surviving.partialCloseCount = (surviving.partialCloseCount ?? 0) + 1;
+            surviving.lastPartialCloseAt = new Date().toISOString();
+            appendLedgerTransaction(this.store.state, {
+              externalRef: `oms-pclose-${pos.dealId}-${surviving.lastPartialCloseAt}`,
+              environment: pos.environment,
+              accountId: pos.accountId,
+              brokerEpic: pos.brokerEpic,
+              dealId: pos.dealId,
+              positionId: pos.positionId,
+              type: 'PARTIAL_CLOSE',
+              size: closedSize,
+              price: confirmLevel,
+              grossAmount: Number(legPnl.toFixed(2)),
+              commission: 0,
+              financing: 0,
+              netAmount: Number(legPnl.toFixed(2)),
+              currency: acc?.currency ?? 'USD',
+              executedAt: surviving.lastPartialCloseAt,
+              source: 'CAPITAL_COM',
+              note: `Provisional partial close ${closedSize} ${pos.brokerEpic} @ ${confirmLevel}`,
+            });
+            try {
+              const pRatio = closedSize / Math.max(sizeBefore, 1e-8);
+              postCloseSettlementBatch(this.store.state, {
+                environment: pos.environment,
+                accountId: pos.accountId,
+                dealId: pos.dealId,
+                positionId: pos.positionId,
+                brokerEpic: pos.brokerEpic,
+                releasedMarginUsd: Number((pos.marginUsed * pRatio).toFixed(2)),
+                realizedPnlUsd: Number(legPnl.toFixed(2)),
+                currency: acc?.currency ?? 'USD',
+                isPartial: true,
+                externalRefSuffix: surviving.lastPartialCloseAt,
+              });
+            } catch {
+              // Non-fatal
+            }
+          }
+        }
+
+        const updatedPos =
+          this.store.state.positions.find((p) => p.positionId === positionId) ?? pos;
+        updatedPos.reconciliationStatus = 'CONFIRMED';
+        updatedPos.pendingCloseOutboxId = null;
+
+        const resultClosedFull = closedFull || updatedPos.status === 'CLOSED';
+        if (idempKey) {
+          if (!this.store.state.positionIdempotencyRecords) {
+            this.store.state.positionIdempotencyRecords = {};
+          }
+          this.store.state.positionIdempotencyRecords[idempKey] = {
+            positionId: updatedPos.positionId,
+            operation: 'PARTIAL_CLOSE',
+            closedSize,
+            closedFull: resultClosedFull,
+            resolvedAt: new Date().toISOString(),
+          };
+        }
+
+        this.store.appendAudit({
+          actor,
+          domain: 'OMS',
+          environment: pos.environment,
+          action: resultClosedFull ? 'POSITION_CLOSED' : 'POSITION_PARTIAL_CLOSED',
+          correlationId: pos.dealId,
+          summary: `Confirmed partial close ${closedSize} ${pos.brokerEpic} (${pos.direction}); remaining=${updatedPos.status === 'CLOSED' ? 0 : updatedPos.size} on ${pos.environment}`,
+        });
+        this.store.pushNotification({
+          category: 'POSITION',
+          severity: 'INFO',
+          environment: pos.environment,
+          title: `Partial Close: ${pos.brokerEpic}`,
+          message: `Closed ${closedSize} units on ${pos.environment} · Remaining ${updatedPos.status === 'CLOSED' ? 0 : updatedPos.size}`,
+        });
+        this.store.save();
+        return {
+          position: updatedPos,
+          closedSize,
+          closedFull: resultClosedFull,
+        };
+      });
+
+    if (idempKey) {
+      const p = run();
+      this.inFlightPositionIdempotency.set(idempKey, p);
+      try {
+        return await p;
+      } finally {
+        this.inFlightPositionIdempotency.delete(idempKey);
       }
-      outboxEntry.status = 'CONFIRMED';
-      outboxEntry.updatedAt = new Date().toISOString();
-    } catch (err) {
-      outboxEntry.status = 'RECONCILIATION_REQUIRED';
-      outboxEntry.lastError = err instanceof Error ? err.message : 'Partial close dispatch error';
-      outboxEntry.updatedAt = new Date().toISOString();
-      this.store.save();
-      throw err;
     }
-
-    await this.reconcileBrokerState(pos.environment);
-
-    const updatedPos =
-      this.store.state.positions.find((p) => p.positionId === positionId) ?? pos;
-
-    this.store.appendAudit({
-      actor,
-      domain: 'OMS',
-      environment: pos.environment,
-      action: closedFull || updatedPos.status === 'CLOSED' ? 'POSITION_CLOSED' : 'POSITION_PARTIAL_CLOSED',
-      correlationId: pos.dealId,
-      summary: `Partially closed ${closedSize} ${pos.brokerEpic} (${pos.direction}); remaining=${updatedPos.status === 'CLOSED' ? 0 : updatedPos.size} on ${pos.environment}`,
-    });
-    this.store.pushNotification({
-      category: 'POSITION',
-      severity: 'INFO',
-      environment: pos.environment,
-      title: `Partial Close: ${pos.brokerEpic}`,
-      message: `Closed ${closedSize} units on ${pos.environment} · Remaining ${updatedPos.status === 'CLOSED' ? 0 : updatedPos.size}`,
-    });
-    this.store.save();
-    return {
-      position: updatedPos,
-      closedSize,
-      closedFull: closedFull || updatedPos.status === 'CLOSED',
-    };
+    return run();
   }
 
   public async amendPosition(
     positionId: string,
     stopLoss: number | null,
     takeProfit: number | null,
-    actor: string
+    actor: string,
+    options?: { preventLoosening?: boolean; idempotencyKey?: string }
   ): Promise<Position> {
-    const pos = this.store.state.positions.find((p) => p.positionId === positionId);
-    if (!pos) throw new Error('Position not found');
-    if (pos.status !== 'OPEN') {
-      throw new Error('Cannot amend a closed position');
-    }
-
-    const adapter = this.getAdapter(pos.environment);
-    if (!adapter.hasActiveSession(pos.environment)) {
-      throw new Error(`${pos.environment} session inactive — cannot amend position`);
-    }
-
-    const inst = this.store.state.instruments.find((i) => i.brokerEpic === pos.brokerEpic);
-    const quote = this.marketFeed.getQuote(pos.environment, pos.brokerEpic);
-    const markPrice =
-      pos.direction === 'BUY'
-        ? quote?.bid ?? pos.currentBid
-        : quote?.ask ?? pos.currentAsk;
-
-    if (stopLoss !== null && Number.isFinite(markPrice) && markPrice > 0) {
-      if (pos.direction === 'BUY' && stopLoss >= markPrice) {
-        throw new Error(`BUY stopLoss (${stopLoss}) must remain below current bid (${markPrice})`);
+    const idempKey = options?.idempotencyKey;
+    if (idempKey) {
+      const existingRec = this.store.state.positionIdempotencyRecords?.[idempKey];
+      if (existingRec) {
+        const cachedPos = this.store.state.positions.find(
+          (p) => p.positionId === existingRec.positionId
+        );
+        if (cachedPos) return cachedPos;
       }
-      if (pos.direction === 'SELL' && stopLoss <= markPrice) {
-        throw new Error(`SELL stopLoss (${stopLoss}) must remain above current ask (${markPrice})`);
-      }
+      const inFlight = this.inFlightPositionIdempotency.get(idempKey);
+      if (inFlight) return (await inFlight) as Position;
     }
 
-    const roundedSl = this.roundToTick(stopLoss, inst?.spec.tickSize);
-    const roundedTp = this.roundToTick(takeProfit, inst?.spec.tickSize);
-    await adapter.amendPosition(
-      pos.environment,
-      pos.dealId,
-      roundedSl,
-      roundedTp,
-      pos.accountId
-    );
-    await this.reconcileBrokerState(pos.environment);
+    const run = async () =>
+      this.withPositionLock(positionId, 'AMEND_POSITION', async () => {
+        const pos = this.store.state.positions.find((p) => p.positionId === positionId);
+        if (!pos) throw new Error('Position not found');
+        if (pos.status !== 'OPEN') {
+          throw new Error('Cannot amend a closed position');
+        }
+        if (
+          pos.reconciliationStatus === 'RECONCILIATION_REQUIRED' ||
+          pos.reconciliationStatus === 'CLOSE_PENDING'
+        ) {
+          throw new Error(
+            `Cannot amend position ${pos.dealId} while close reconciliation is pending`
+          );
+        }
 
-    this.store.appendAudit({
-      actor,
-      domain: 'OMS',
-      environment: pos.environment,
-      action: 'POSITION_AMENDED',
-      correlationId: pos.dealId,
-      summary: `Amended ${pos.brokerEpic} SL=${roundedSl ?? 'none'} TP=${roundedTp ?? 'none'}`,
-    });
-    this.store.save();
-    return this.store.state.positions.find((p) => p.positionId === positionId) ?? pos;
+        const adapter = this.getAdapter(pos.environment);
+        if (!adapter.hasActiveSession(pos.environment)) {
+          throw new Error(`${pos.environment} session inactive — cannot amend position`);
+        }
+
+        const inst = this.store.state.instruments.find((i) => i.brokerEpic === pos.brokerEpic);
+        const quote = this.marketFeed.getQuote(pos.environment, pos.brokerEpic);
+        const markPrice =
+          pos.direction === 'BUY'
+            ? quote?.bid ?? pos.currentBid
+            : quote?.ask ?? pos.currentAsk;
+
+        if (stopLoss !== null && Number.isFinite(markPrice) && markPrice > 0) {
+          if (pos.direction === 'BUY' && stopLoss >= markPrice) {
+            throw new Error(`BUY stopLoss (${stopLoss}) must remain below current bid (${markPrice})`);
+          }
+          if (pos.direction === 'SELL' && stopLoss <= markPrice) {
+            throw new Error(`SELL stopLoss (${stopLoss}) must remain above current ask (${markPrice})`);
+          }
+        }
+
+        const roundedSl = this.roundToTick(stopLoss, inst?.spec.tickSize);
+        const roundedTp = this.roundToTick(takeProfit, inst?.spec.tickSize);
+
+        // Enforce monotonic non-loosening protective stop-loss invariant when requested (always ON for automated engines)
+        if (options?.preventLoosening && pos.stopLoss !== null && Number.isFinite(pos.stopLoss)) {
+          if (roundedSl === null) {
+            throw new Error(
+              `Protective SL removal blocked for ${pos.brokerEpic}: existing stopLoss ${pos.stopLoss} cannot be cleared automatically`
+            );
+          }
+          if (pos.direction === 'BUY' && roundedSl < pos.stopLoss - 1e-9) {
+            throw new Error(
+              `Protective SL loosening blocked for BUY ${pos.brokerEpic}: cannot lower SL from ${pos.stopLoss} to ${roundedSl}`
+            );
+          }
+          if (pos.direction === 'SELL' && roundedSl > pos.stopLoss + 1e-9) {
+            throw new Error(
+              `Protective SL loosening blocked for SELL ${pos.brokerEpic}: cannot raise SL from ${pos.stopLoss} to ${roundedSl}`
+            );
+          }
+        }
+
+        await adapter.amendPosition(
+          pos.environment,
+          pos.dealId,
+          roundedSl,
+          roundedTp,
+          pos.accountId
+        );
+        await this.reconcileBrokerState(pos.environment);
+
+        if (idempKey) {
+          if (!this.store.state.positionIdempotencyRecords) {
+            this.store.state.positionIdempotencyRecords = {};
+          }
+          this.store.state.positionIdempotencyRecords[idempKey] = {
+            positionId: pos.positionId,
+            operation: 'AMEND',
+            resolvedAt: new Date().toISOString(),
+          };
+        }
+
+        this.store.appendAudit({
+          actor,
+          domain: 'OMS',
+          environment: pos.environment,
+          action: 'POSITION_AMENDED',
+          correlationId: pos.dealId,
+          summary: `Amended ${pos.brokerEpic} SL=${roundedSl ?? 'none'} TP=${roundedTp ?? 'none'}`,
+        });
+        this.store.save();
+        return this.store.state.positions.find((p) => p.positionId === positionId) ?? pos;
+      });
+
+    if (idempKey) {
+      const p = run();
+      this.inFlightPositionIdempotency.set(idempKey, p);
+      try {
+        return await p;
+      } finally {
+        this.inFlightPositionIdempotency.delete(idempKey);
+      }
+    }
+    return run();
   }
 
   public async cancelWorkingOrder(commandId: string, actor: string): Promise<OrderCommand> {
@@ -2121,6 +3177,7 @@ export class RiskAndOmsEngine {
       absNotional: number;
       dailyVol: number;
       returns: number[];
+      returnsByTs: Map<number, number>;
       usedFallbackVol: boolean;
     }
 
@@ -2161,6 +3218,7 @@ export class RiskAndOmsEngine {
           : null);
 
       const returns: number[] = [];
+      const returnsByTs = new Map<number, number>();
       let dailyVol = priorDailyVolByAsset[inst?.assetClass ?? 'COMMODITY'] ?? 0.014;
       let usedFallbackVol = true;
 
@@ -2171,8 +3229,11 @@ export class RiskAndOmsEngine {
         for (let i = 1; i < sorted.length; i++) {
           const prev = sorted[i - 1].closeBid;
           const cur = sorted[i].closeBid;
-          if (prev > 0 && cur > 0) {
-            returns.push(Math.log(cur / prev));
+          const tsMs = Date.parse(sorted[i].timestamp);
+          if (prev > 0 && cur > 0 && Number.isFinite(tsMs)) {
+            const logRet = Math.log(cur / prev);
+            returns.push(logRet);
+            returnsByTs.set(tsMs, logRet);
           }
         }
         if (returns.length >= 15) {
@@ -2200,6 +3261,7 @@ export class RiskAndOmsEngine {
         absNotional,
         dailyVol,
         returns,
+        returnsByTs,
         usedFallbackVol,
       });
     }
@@ -2210,30 +3272,44 @@ export class RiskAndOmsEngine {
       0
     );
 
-    // Covariance-based Parametric VaR (using aligned returns where available, else 0.35 baseline corr)
+    // Covariance-based Parametric VaR using strictly timestamp-aligned log returns (fallback 0.35 corr)
     let portfolioVarianceUsd2 = 0;
+    let unalignedPairCount = 0;
     for (let i = 0; i < posSeriesList.length; i++) {
       for (let j = 0; j < posSeriesList.length; j++) {
         const a = posSeriesList[i];
         const b = posSeriesList[j];
         let corr = i === j ? 1 : 0.35;
-        if (i !== j && a.returns.length >= 15 && b.returns.length >= 15) {
-          const n = Math.min(a.returns.length, b.returns.length);
-          const ra = a.returns.slice(-n);
-          const rb = b.returns.slice(-n);
-          const ma = ra.reduce((s, x) => s + x, 0) / n;
-          const mb = rb.reduce((s, x) => s + x, 0) / n;
-          let cov = 0;
-          let va = 0;
-          let vb = 0;
-          for (let k = 0; k < n; k++) {
-            cov += (ra[k] - ma) * (rb[k] - mb);
-            va += (ra[k] - ma) ** 2;
-            vb += (rb[k] - mb) ** 2;
+        if (i !== j && a.returnsByTs.size >= 15 && b.returnsByTs.size >= 15) {
+          const ra: number[] = [];
+          const rb: number[] = [];
+          for (const [tsMs, valA] of a.returnsByTs.entries()) {
+            const valB = b.returnsByTs.get(tsMs);
+            if (typeof valB === 'number') {
+              ra.push(valA);
+              rb.push(valB);
+            }
           }
-          if (va > 0 && vb > 0) {
-            corr = Math.max(-1, Math.min(1, cov / Math.sqrt(va * vb)));
+          if (ra.length >= 15) {
+            const n = ra.length;
+            const ma = ra.reduce((s, x) => s + x, 0) / n;
+            const mb = rb.reduce((s, x) => s + x, 0) / n;
+            let cov = 0;
+            let va = 0;
+            let vb = 0;
+            for (let k = 0; k < n; k++) {
+              cov += (ra[k] - ma) * (rb[k] - mb);
+              va += (ra[k] - ma) ** 2;
+              vb += (rb[k] - mb) ** 2;
+            }
+            if (va > 0 && vb > 0) {
+              corr = Math.max(-1, Math.min(1, cov / Math.sqrt(va * vb)));
+            }
+          } else if (i < j) {
+            unalignedPairCount++;
           }
+        } else if (i < j) {
+          unalignedPairCount++;
         }
         portfolioVarianceUsd2 +=
           a.signedNotional * a.dailyVol * b.signedNotional * b.dailyVol * corr;
@@ -2244,32 +3320,45 @@ export class RiskAndOmsEngine {
     const parametricVar95Usd = Number((portfolioDailyStdUsd * 1.64485).toFixed(2));
     const parametricVar99Usd = Number((portfolioDailyStdUsd * 2.32635).toFixed(2));
 
-    // Historical VaR & Expected Shortfall (CVaR 95%)
+    // Historical VaR & Expected Shortfall (CVaR 95%) strictly over common aligned timestamps
     let historicalVar95Usd = parametricVar95Usd;
     let historicalVar99Usd = parametricVar99Usd;
     let expectedShortfall95Usd = Number((portfolioDailyStdUsd * 2.0627).toFixed(2));
 
-    const withHistory = posSeriesList.filter((ps) => ps.returns.length >= 20);
+    const withHistory = posSeriesList.filter((ps) => ps.returnsByTs.size >= 20);
+    let alignedCommonCount = 0;
     if (withHistory.length === posSeriesList.length && withHistory.length > 0) {
-      const n = Math.min(...withHistory.map((ps) => ps.returns.length));
-      const pnlSamples: number[] = [];
-      for (let k = 0; k < n; k++) {
-        let dayPnl = 0;
-        for (const ps of withHistory) {
-          const r = ps.returns[ps.returns.length - n + k];
-          // Scale intraday sample variance toward 1-day horizon if bar return is smaller
-          dayPnl += ps.signedNotional * r * (ps.dailyVol / Math.max(1e-6, Math.sqrt(ps.returns.reduce((acc, x) => acc + x * x, 0) / ps.returns.length)));
+      const firstKeys = Array.from(withHistory[0].returnsByTs.keys()).sort((a, b) => a - b);
+      const commonTs = firstKeys.filter((ts) =>
+        withHistory.every((ps) => ps.returnsByTs.has(ts))
+      );
+      alignedCommonCount = commonTs.length;
+      if (commonTs.length >= 20) {
+        const pnlSamples: number[] = [];
+        const scaleFactors = withHistory.map((ps) => {
+          const rms = Math.sqrt(
+            ps.returns.reduce((acc, x) => acc + x * x, 0) / Math.max(1, ps.returns.length)
+          );
+          return ps.dailyVol / Math.max(1e-6, rms);
+        });
+        for (const ts of commonTs) {
+          let dayPnl = 0;
+          for (let idx = 0; idx < withHistory.length; idx++) {
+            const ps = withHistory[idx];
+            const r = ps.returnsByTs.get(ts)!;
+            dayPnl += ps.signedNotional * r * scaleFactors[idx];
+          }
+          pnlSamples.push(dayPnl);
         }
-        pnlSamples.push(dayPnl);
+        const losses = pnlSamples.map((p) => -p).sort((a, b) => b - a);
+        const idx95 = Math.min(losses.length - 1, Math.max(0, Math.floor(losses.length * 0.05)));
+        const idx99 = Math.min(losses.length - 1, Math.max(0, Math.floor(losses.length * 0.01)));
+        historicalVar95Usd = Number(Math.max(0, losses[idx95]).toFixed(2));
+        historicalVar99Usd = Number(Math.max(historicalVar95Usd, losses[idx99]).toFixed(2));
+        const tailSlice = losses.slice(0, Math.max(1, idx95 + 1));
+        const cvar = tailSlice.reduce((s, x) => s + x, 0) / tailSlice.length;
+        expectedShortfall95Usd = Number(Math.max(historicalVar95Usd, cvar).toFixed(2));
       }
-      const losses = pnlSamples.map((p) => -p).sort((a, b) => b - a);
-      const idx95 = Math.min(losses.length - 1, Math.max(0, Math.floor(losses.length * 0.05)));
-      const idx99 = Math.min(losses.length - 1, Math.max(0, Math.floor(losses.length * 0.01)));
-      historicalVar95Usd = Number(Math.max(0, losses[idx95]).toFixed(2));
-      historicalVar99Usd = Number(Math.max(historicalVar95Usd, losses[idx99]).toFixed(2));
-      const tailSlice = losses.slice(0, Math.max(1, idx95 + 1));
-      const cvar = tailSlice.reduce((s, x) => s + x, 0) / tailSlice.length;
-      expectedShortfall95Usd = Number(Math.max(historicalVar95Usd, cvar).toFixed(2));
     }
 
     const breakdown: PositionRiskBreakdown[] = posSeriesList.map((ps) => {
@@ -2315,9 +3404,230 @@ export class RiskAndOmsEngine {
       openPositionCount: openPositions.length,
       positions: breakdown,
       dataCoverageNote:
-        fallbackCount === 0
-          ? `Computed from live candle return series across all ${openPositions.length} open position(s).`
-          : `${openPositions.length - fallbackCount}/${openPositions.length} position(s) used live candles; ${fallbackCount} used conservative asset-class volatility prior until 20+ bars load.`,
+        fallbackCount === 0 && unalignedPairCount === 0
+          ? `Computed from timestamp-aligned candle returns (${alignedCommonCount} common bars) across ${openPositions.length} open position(s).`
+          : `${openPositions.length - fallbackCount}/${openPositions.length} position(s) used live candles (${unalignedPairCount} unaligned pair(s) used 0.35 prior); ${fallbackCount} used asset-class volatility prior until 20+ bars load.`,
     };
+  }
+
+  /**
+   * Computes deterministic QuickCalc order ticket sizing preview before submitting to RiskWarden.
+   */
+  public computeQuickCalcPreview(params: {
+    environment: BrokerEnvironment;
+    accountId: string;
+    epic: string;
+    direction: OrderDirection;
+    entryPrice?: number;
+    stopLoss: number;
+    takeProfit: number;
+    riskMode: 'PCT' | 'CASH';
+    riskValue: number;
+  }): QuickCalcPreview {
+    const inst = this.store.state.instruments.find(
+      (i) => i.brokerEpic === params.epic || i.instrumentId === params.epic
+    );
+    const acc =
+      this.resolveTargetAccount(params.environment, params.accountId) ??
+      this.store.state.accounts.find((a) => a.environment === params.environment);
+    const quote = this.marketFeed.getQuote(params.environment, inst?.brokerEpic ?? params.epic);
+    const entryPrice =
+      params.entryPrice && params.entryPrice > 0
+        ? params.entryPrice
+        : params.direction === 'BUY'
+        ? quote?.ask ?? quote?.bid ?? 0
+        : quote?.bid ?? quote?.ask ?? 0;
+
+    const warnings: string[] = [];
+    if (!inst) {
+      warnings.push(`Instrument ${params.epic} not loaded in market discovery.`);
+    }
+    if (!quote || quote.quality !== 'VALID') {
+      warnings.push(`Live ${params.environment} quote unavailable or stale.`);
+    }
+
+    const equity = Math.max(0, acc?.equity ?? 100_000);
+    const riskAmountUsd =
+      params.riskMode === 'PCT'
+        ? Number(((equity * Math.max(0, params.riskValue)) / 100).toFixed(2))
+        : Number(Math.max(0, params.riskValue).toFixed(2));
+
+    const stopDistancePrice = Math.abs(entryPrice - params.stopLoss);
+    const tpDistancePrice = Math.abs(params.takeProfit - entryPrice);
+    const epicKey = inst?.brokerEpic ?? params.epic;
+    const stopDistancePips = calculatePipsBetweenPrices(
+      epicKey,
+      entryPrice,
+      params.stopLoss,
+      params.direction === 'BUY' ? 'SELL' : 'BUY'
+    );
+    const rewardToRisk =
+      stopDistancePrice > 0 ? Number((tpDistancePrice / stopDistancePrice).toFixed(2)) : 0;
+
+    const contractSize = inst?.spec.contractSize ?? 1;
+    const envQuotes = this.marketFeed.getAllQuotes(params.environment);
+    const fx = getQuoteToAccountRate(inst?.quoteCurrency ?? 'USD', acc?.currency ?? 'USD', envQuotes);
+    const riskPerUnit = stopDistancePrice * contractSize * fx;
+    const minDeal = inst?.spec.minDealSize ?? 0.01;
+    const maxDeal = inst?.spec.maxDealSize ?? 500;
+    const step = inst?.spec.sizeIncrement || minDeal || 0.01;
+
+    let calculatedSize = 0;
+    if (riskPerUnit > 0 && riskAmountUsd > 0) {
+      const raw = riskAmountUsd / riskPerUnit;
+      const floored = Math.floor(raw / step) * step;
+      const decimals = step.toString().includes('.') ? Math.min(6, step.toString().split('.')[1].length) : 0;
+      calculatedSize = Number(Math.max(0, Math.min(maxDeal, floored)).toFixed(decimals));
+    }
+
+    const withinBrokerBounds =
+      calculatedSize >= minDeal && calculatedSize <= maxDeal && stopDistancePrice > 0;
+    if (calculatedSize > 0 && calculatedSize < minDeal) {
+      warnings.push(
+        `Calculated size ${calculatedSize} is below broker minimum ${minDeal}; widen stop or increase risk budget.`
+      );
+    }
+    if (stopDistancePrice <= 0) {
+      warnings.push('Stop-loss distance must be strictly greater than zero.');
+    }
+    if (
+      (params.direction === 'BUY' && params.stopLoss >= entryPrice) ||
+      (params.direction === 'SELL' && params.stopLoss <= entryPrice)
+    ) {
+      warnings.push(`Stop-loss (${params.stopLoss}) is on the wrong side of ${params.direction} entry (${entryPrice}).`);
+    }
+
+    const lev = inst
+      ? resolveInstrumentLeverage(inst, this.store.state.leverageMargin)
+      : { effectiveMarginFactor: 0.005 };
+    const estimatedMarginUsd = Number(
+      (entryPrice * calculatedSize * contractSize * fx * lev.effectiveMarginFactor).toFixed(2)
+    );
+    const pipUnit = epicKey.includes('JPY') ? 0.01 : epicKey.includes('OIL') ? 0.01 : 0.0001;
+    const pipValuePerLotUsd = Number((pipUnit * contractSize * fx).toFixed(4));
+
+    return {
+      epic: epicKey,
+      environment: params.environment,
+      direction: params.direction,
+      entryPrice: Number(entryPrice.toFixed(5)),
+      stopLoss: params.stopLoss,
+      takeProfit: params.takeProfit,
+      riskMode: params.riskMode,
+      riskValue: params.riskValue,
+      riskAmountUsd,
+      stopDistancePrice: Number(stopDistancePrice.toFixed(5)),
+      stopDistancePips: Number(Math.abs(stopDistancePips).toFixed(1)),
+      rewardToRisk,
+      calculatedSize,
+      estimatedMarginUsd,
+      pipValuePerLotUsd,
+      withinBrokerBounds,
+      warnings,
+    };
+  }
+
+  /**
+   * Executes a balanced Double-Entry Demo/Paper account replenishment batch.
+   * Refuses LIVE accounts to protect real capital accounting integrity.
+   */
+  public postDemoTopUp(params: {
+    environment: BrokerEnvironment;
+    amountUsd: number;
+    actor: string;
+    accountId?: string;
+    note?: string;
+  }): { account: BrokerAccount; batch: GlJournalBatch } {
+    if (params.environment === 'LIVE') {
+      throw new Error('Demo top-up cannot be applied to LIVE brokerage accounts.');
+    }
+    if (!Number.isFinite(params.amountUsd) || params.amountUsd <= 0 || params.amountUsd > 10_000_000) {
+      throw new Error('Top-up amount must be between $0.01 and $10,000,000.');
+    }
+    const cleanAmount = Number(params.amountUsd.toFixed(2));
+
+    if (params.environment === 'PAPER') {
+      const cashRes = this.paperAdapter.applyCashflow(
+        'DEPOSIT',
+        cleanAmount,
+        params.note ?? `Paper top-up ($${cleanAmount.toFixed(2)}) by ${params.actor}`
+      );
+      const batch = postDemoTopUpBatch(this.store.state, {
+        accountId: cashRes.account.accountId,
+        environment: 'PAPER',
+        amountUsd: cleanAmount,
+        currency: cashRes.account.currency,
+        actor: params.actor,
+      });
+      this.store.appendAudit({
+        actor: params.actor,
+        domain: 'OMS',
+        environment: 'PAPER',
+        action: 'DEMO_TOPUP_POSTED',
+        correlationId: batch.batchId,
+        summary: `Posted balanced Paper Top-Up $${cleanAmount.toFixed(2)} (GL ${batch.batchId})`,
+      });
+      this.store.save();
+      return { account: cashRes.account, batch };
+    }
+
+    const demoAcc = this.store.state.accounts.find((a) => a.environment === 'DEMO');
+    if (!demoAcc) {
+      throw new Error('DEMO account not initialized.');
+    }
+    const targetSubId = params.accountId ?? demoAcc.accountId;
+    demoAcc.balance = Number((demoAcc.balance + cleanAmount).toFixed(2));
+    demoAcc.equity = Number((demoAcc.equity + cleanAmount).toFixed(2));
+    demoAcc.availableMargin = Number((demoAcc.availableMargin + cleanAmount).toFixed(2));
+    demoAcc.peakEquity = Math.max(demoAcc.peakEquity, demoAcc.equity);
+    if (demoAcc.subAccounts) {
+      const sub = demoAcc.subAccounts.find((s) => s.accountId === targetSubId) ?? demoAcc.subAccounts[0];
+      if (sub) {
+        sub.balance = Number((sub.balance + cleanAmount).toFixed(2));
+        sub.deposit = Number((sub.deposit + cleanAmount).toFixed(2));
+        sub.available = Number((sub.available + cleanAmount).toFixed(2));
+        sub.equity = Number(((sub.equity ?? sub.balance) + cleanAmount).toFixed(2));
+      }
+    }
+
+    appendLedgerTransaction(this.store.state, {
+      externalRef: `demo-topup-${targetSubId}-${Date.now()}`,
+      environment: 'DEMO',
+      accountId: targetSubId,
+      type: 'DEPOSIT',
+      grossAmount: cleanAmount,
+      commission: 0,
+      financing: 0,
+      netAmount: cleanAmount,
+      currency: demoAcc.currency,
+      executedAt: new Date().toISOString(),
+      source: 'OWNER_CASHFLOW',
+      note: params.note ?? `Demo Capital Top-Up ($${cleanAmount.toFixed(2)})`,
+    });
+
+    const batch = postDemoTopUpBatch(this.store.state, {
+      accountId: targetSubId,
+      environment: 'DEMO',
+      amountUsd: cleanAmount,
+      currency: demoAcc.currency,
+      actor: params.actor,
+    });
+    this.store.appendAudit({
+      actor: params.actor,
+      domain: 'OMS',
+      environment: 'DEMO',
+      action: 'DEMO_TOPUP_POSTED',
+      correlationId: batch.batchId,
+      summary: `Posted balanced Demo Top-Up $${cleanAmount.toFixed(2)} (GL ${batch.batchId})`,
+    });
+    this.store.pushNotification({
+      category: 'SYSTEM',
+      severity: 'INFO',
+      environment: 'DEMO',
+      title: 'Demo Capital Replenished',
+      message: `Added +$${cleanAmount.toFixed(2)} to ${demoAcc.accountName} (GL Batch ${batch.batchId}).`,
+    });
+    this.store.save();
+    return { account: demoAcc, batch };
   }
 }

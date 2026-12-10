@@ -16,12 +16,16 @@ import type {
   CapitalEnvironment,
   ChiefIntelligenceCycle,
   ConfigRevisionRecord,
+  ConflictResolutionPolicy,
   ConnectionDiagnosticEvent,
+  CoPilotProposal,
   EconomicEvent,
   EmergencyControlState,
+  GlJournalBatch,
   IncidentItem,
   IndicatorDefaultsConfig,
   Instrument,
+  LedgerTransactionRecord,
   LeverageMarginConfig,
   NotificationItem,
   OrderCommand,
@@ -34,7 +38,10 @@ import type {
   PositionSupervisionEvent,
   RiskPolicyConfig,
   SignalItem,
+  SkillAutonomyMode,
+  SkillRuntimeState,
   StrategyDefinition,
+  TradeDossier,
   TradingDefaultsConfig,
   UserPreferencesConfig,
   VaultCredentialStatus,
@@ -60,8 +67,19 @@ export interface PersistedState {
   signals: SignalItem[];
   orders: OrderCommand[];
   positions: Position[];
+  ledgerTransactions?: LedgerTransactionRecord[];
   outboxCommands?: OutboxCommandRecord[];
   idempotencyRecords?: Record<string, string>;
+  positionIdempotencyRecords?: Record<
+    string,
+    {
+      positionId: string;
+      operation: 'CLOSE' | 'PARTIAL_CLOSE' | 'AMEND';
+      closedSize?: number;
+      closedFull?: boolean;
+      resolvedAt: string;
+    }
+  >;
   lastIntelligenceCycle?: ChiefIntelligenceCycle | null;
   riskPolicy: Record<BrokerEnvironment, RiskPolicyConfig>;
   tradingDefaults: TradingDefaultsConfig;
@@ -86,6 +104,11 @@ export interface PersistedState {
   positionSupervisionConfig?: PositionSupervisionConfig;
   positionSupervisionEvents?: PositionSupervisionEvent[];
   activeTradeDecisions?: ActiveTradeDecision[];
+  skillRuntime?: SkillRuntimeState;
+  glBatches?: GlJournalBatch[];
+  tradeDossiers?: TradeDossier[];
+  coPilotProposals?: CoPilotProposal[];
+  skillAutonomyOverrides?: Record<string, SkillAutonomyMode>;
 }
 
 const DATA_DIR = path.resolve(process.cwd(), '.data');
@@ -985,6 +1008,7 @@ export function createInitialState(): PersistedState {
     signals: [],
     orders: [],
     positions: [],
+    ledgerTransactions: [],
     outboxCommands: [],
     idempotencyRecords: {},
     lastIntelligenceCycle: null,
@@ -1185,6 +1209,7 @@ export function createInitialState(): PersistedState {
       maxConcurrentPositions: 3,
       cooldownMinutes: 15,
       monitoredEpics: [],
+      automatedEpicsByEnv: { PAPER: [], DEMO: [], LIVE: [] },
       lastScanAt: null,
       recentDecisions: [],
     },
@@ -1193,6 +1218,31 @@ export function createInitialState(): PersistedState {
       ownerIdentity: 'Project Owner',
       riskPolicyRevisions: { DEMO: 1, LIVE: 1 },
     }),
+    skillRuntime: {
+      activeSkillId: 'usoil_pingpong',
+      targetEpic: 'OIL_CRUDE',
+      lotMode: 'FIXED_MIN_LOT',
+      isBotActive: false,
+      laserFocusActive: false,
+      conflictPolicy: 'DOMINANT_CONVICTION_SIZE_HAIRCUT',
+      dailyPipsCollected: 0,
+      dailyTradesCount: 0,
+      consecutiveLosses: 0,
+      cooldownUntilMs: 0,
+      maxDailyTrades: 50,
+      maxSpreadPips: 5.5,
+      minMarginLevelPct: 150,
+      dailyLossCapPct: 2.5,
+      dailyDateKey: nowIso.slice(0, 10),
+      lastAiReasoning:
+        'System ready — USOIL Ping-Pong wave skill awaiting evaluation or activation.',
+      lastDecisionAction: 'HOLD',
+      lastDecisionExecuted: false,
+      lastSmcSummary: null,
+      lastNewsGuardStatus: null,
+      lastAdjudication: null,
+      lastEvaluatedAt: null,
+    },
     positionSupervisionConfig: {
       enabled: true,
       autoAdjustProtection: true,
@@ -1204,6 +1254,10 @@ export function createInitialState(): PersistedState {
     },
     positionSupervisionEvents: [],
     activeTradeDecisions: [],
+    glBatches: [],
+    tradeDossiers: [],
+    coPilotProposals: [],
+    skillAutonomyOverrides: {},
   };
 }
 
@@ -1553,9 +1607,49 @@ export class StateStore {
         maxConcurrentPositions: 3,
         cooldownMinutes: 15,
         monitoredEpics: [],
+        automatedEpicsByEnv: { PAPER: [], DEMO: [], LIVE: [] },
         lastScanAt: null,
         recentDecisions: [],
       };
+      changed = true;
+    }
+    if (!s.atieConfig.automatedEpicsByEnv) {
+      const legacyMonitored = Array.isArray(s.atieConfig.monitoredEpics)
+        ? Array.from(
+            new Set(
+              s.atieConfig.monitoredEpics.map((e) => String(e).trim().toUpperCase()).filter(Boolean)
+            )
+          )
+        : [];
+      s.atieConfig.automatedEpicsByEnv = {
+        PAPER: s.activeEnvironment === 'PAPER' ? legacyMonitored : [],
+        DEMO: s.activeEnvironment === 'DEMO' ? legacyMonitored : [],
+        LIVE: s.activeEnvironment === 'LIVE' ? legacyMonitored : [],
+      };
+      changed = true;
+    } else {
+      for (const envKey of ['PAPER', 'DEMO', 'LIVE'] as const) {
+        const rawList = s.atieConfig.automatedEpicsByEnv[envKey];
+        const normList = Array.isArray(rawList)
+          ? Array.from(new Set(rawList.map((e) => String(e).trim().toUpperCase()).filter(Boolean)))
+          : [];
+        if (
+          !Array.isArray(rawList) ||
+          normList.length !== rawList.length ||
+          normList.some((ep, idx) => ep !== rawList[idx])
+        ) {
+          s.atieConfig.automatedEpicsByEnv[envKey] = normList;
+          changed = true;
+        }
+      }
+    }
+    const activeEnvUniverse = s.atieConfig.automatedEpicsByEnv[s.activeEnvironment] ?? [];
+    if (
+      !Array.isArray(s.atieConfig.monitoredEpics) ||
+      s.atieConfig.monitoredEpics.length !== activeEnvUniverse.length ||
+      activeEnvUniverse.some((ep, idx) => ep !== s.atieConfig.monitoredEpics[idx])
+    ) {
+      s.atieConfig.monitoredEpics = [...activeEnvUniverse];
       changed = true;
     }
 
@@ -1665,6 +1759,10 @@ export class StateStore {
       changed = true;
     }
 
+    if (!s.ledgerTransactions) {
+      s.ledgerTransactions = [];
+      changed = true;
+    }
     if (!s.outboxCommands) {
       s.outboxCommands = [];
       changed = true;
@@ -1720,6 +1818,75 @@ export class StateStore {
     }
     if (s.atieConfig && s.atieConfig.activeTradeManagementEnabled === undefined) {
       s.atieConfig.activeTradeManagementEnabled = true;
+      changed = true;
+    }
+    if (!s.skillRuntime) {
+      s.skillRuntime = {
+        activeSkillId: 'usoil_pingpong',
+        targetEpic: 'OIL_CRUDE',
+        lotMode: 'FIXED_MIN_LOT',
+        isBotActive: false,
+        laserFocusActive: false,
+        conflictPolicy: 'DOMINANT_CONVICTION_SIZE_HAIRCUT',
+        dailyPipsCollected: 0,
+        dailyTradesCount: 0,
+        consecutiveLosses: 0,
+        cooldownUntilMs: 0,
+        maxDailyTrades: 50,
+        maxSpreadPips: 5.5,
+        minMarginLevelPct: 150,
+        dailyLossCapPct: 2.5,
+        dailyDateKey: nowIso.slice(0, 10),
+        lastAiReasoning:
+          'System ready — USOIL Ping-Pong wave skill awaiting evaluation or activation.',
+        lastDecisionAction: 'HOLD',
+        lastDecisionExecuted: false,
+        lastSmcSummary: null,
+        lastNewsGuardStatus: null,
+        lastAdjudication: null,
+        lastEvaluatedAt: null,
+      };
+      changed = true;
+    } else {
+      if (
+        s.skillRuntime.activeSkillId === 'usoil_pingpong' &&
+        s.skillRuntime.maxSpreadPips === 3.5
+      ) {
+        s.skillRuntime.maxSpreadPips = 5.5;
+        changed = true;
+      }
+      if (!s.skillRuntime.conflictPolicy) {
+        s.skillRuntime.conflictPolicy = 'DOMINANT_CONVICTION_SIZE_HAIRCUT';
+        changed = true;
+      }
+      if (s.skillRuntime.laserFocusActive === undefined) {
+        s.skillRuntime.laserFocusActive = false;
+        changed = true;
+      }
+      if (s.skillRuntime.lastAdjudication === undefined) {
+        s.skillRuntime.lastAdjudication = null;
+        changed = true;
+      }
+      if (/[\u0600-\u06FF]/.test(s.skillRuntime.lastAiReasoning || '')) {
+        s.skillRuntime.lastAiReasoning =
+          'System ready — USOIL Ping-Pong wave skill synchronized to English canonical mode.';
+        changed = true;
+      }
+    }
+    if (!s.glBatches) {
+      s.glBatches = [];
+      changed = true;
+    }
+    if (!s.tradeDossiers) {
+      s.tradeDossiers = [];
+      changed = true;
+    }
+    if (!s.coPilotProposals) {
+      s.coPilotProposals = [];
+      changed = true;
+    }
+    if (!s.skillAutonomyOverrides) {
+      s.skillAutonomyOverrides = {};
       changed = true;
     }
     if (this.ensureStrategyQualifications()) {

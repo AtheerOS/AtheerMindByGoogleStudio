@@ -68,7 +68,10 @@ export function AuthModal() {
 
   return (
     <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs flex items-center justify-center px-4">
-      <div className="w-full max-w-md bg-[var(--bg-surface)] border border-[var(--border-strong)] rounded-lg p-6 space-y-4 shadow-2xl">
+      <div
+        style={{ color: '#087efc' }}
+        className="w-full max-w-md bg-[var(--bg-surface)] border border-[var(--border-strong)] rounded-lg p-6 space-y-4 shadow-2xl"
+      >
         <div className="flex items-start justify-between gap-3">
           <div className="flex items-center gap-2.5">
             <div className="p-2 rounded-md bg-[var(--bg-input)] border border-[var(--border-subtle)] text-[var(--accent-gold)]">
@@ -149,7 +152,8 @@ export function AuthModal() {
             <button
               type="submit"
               disabled={submitting}
-              className="px-4 py-2 text-xs font-semibold rounded-md bg-[var(--accent-gold)] text-[var(--accent-gold-fg)] disabled:opacity-60"
+              style={{ backgroundColor: '#623d57' }}
+              className="px-4 py-2 text-xs font-semibold rounded-md text-[var(--accent-gold-fg)] disabled:opacity-60"
             >
               {submitting ? 'Verifying...' : passcodeClaimed ? 'Unlock Session' : 'Claim & Unlock'}
             </button>

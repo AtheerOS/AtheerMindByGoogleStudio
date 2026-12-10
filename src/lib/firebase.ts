@@ -24,7 +24,14 @@ import {
   where,
 } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
-import type { BacktestResult, BrokerEnvironment, CandleResolution, WorkspaceLayout } from '../types/trading.ts';
+import type {
+  BacktestResult,
+  BrokerEnvironment,
+  CandleResolution,
+  GlJournalBatch,
+  TradeDossier,
+  WorkspaceLayout,
+} from '../types/trading.ts';
 
 const app = initializeApp(firebaseConfig);
 export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
@@ -333,6 +340,73 @@ export async function saveCloudBacktestSummary(
     } else {
       await updateDoc(ref, {
         ...metrics,
+        updatedAt: serverTimestamp(),
+      });
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function saveCloudGlBatchSummary(
+  userId: string,
+  batch: GlJournalBatch
+): Promise<void> {
+  const batchId = sanitizeDocId(batch.batchId);
+  const path = `users/${userId}/glBatches/${batchId}`;
+  const ref = doc(db, 'users', userId, 'glBatches', batchId);
+  try {
+    const existing = await getDoc(ref);
+    if (!existing.exists()) {
+      await setDoc(ref, {
+        ownerId: userId,
+        batchId,
+        environment: batch.environment,
+        eventType: batch.eventType.slice(0, 48),
+        totalDebitScaled: Math.max(0, Math.round(batch.totalDebitScaled)),
+        totalCreditScaled: Math.max(0, Math.round(batch.totalCreditScaled)),
+        isBalanced: Boolean(batch.isBalanced),
+        note: (batch.note || '').slice(0, 320),
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function saveCloudTradeDossier(
+  userId: string,
+  dossier: TradeDossier
+): Promise<void> {
+  const dossierId = sanitizeDocId(dossier.dossierId);
+  const path = `users/${userId}/dossiers/${dossierId}`;
+  const ref = doc(db, 'users', userId, 'dossiers', dossierId);
+  try {
+    const existing = await getDoc(ref);
+    if (!existing.exists()) {
+      await setDoc(ref, {
+        ownerId: userId,
+        dossierId,
+        environment: dossier.environment,
+        brokerEpic: dossier.brokerEpic.slice(0, 64),
+        direction: dossier.direction,
+        skillId: dossier.skillId.slice(0, 64),
+        status: dossier.status,
+        realizedPips: Number(dossier.realizedPips) || 0,
+        maxFavorablePips: Number(dossier.maxFavorablePips) || 0,
+        maxAdversePips: Number(dossier.maxAdversePips) || 0,
+        entryRationale: (dossier.entryRationale || 'Execution record').slice(0, 1000),
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await updateDoc(ref, {
+        status: dossier.status,
+        realizedPips: Number(dossier.realizedPips) || 0,
+        maxFavorablePips: Number(dossier.maxFavorablePips) || 0,
+        maxAdversePips: Number(dossier.maxAdversePips) || 0,
         updatedAt: serverTimestamp(),
       });
     }

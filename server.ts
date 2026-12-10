@@ -5,17 +5,20 @@ import http from 'http';
 import path from 'path';
 import { createServer as createViteServer } from 'vite';
 import { WebSocket, WebSocketServer } from 'ws';
-import { defaultAiRegistry } from './server/aiProvider.ts';
+import { defaultAiRegistry, GeminiApiError } from './server/aiProvider.ts';
 import {
   computeStrategyHealth,
   runAtieAnalysis,
   runChiefIntelligenceCycle,
 } from './server/atieEngine.ts';
 import { CapitalComAdapter, defaultLeverageForAssetClass } from './server/capitalAdapter.ts';
+import { computeTrialBalance, verifyLedgerIntegrity } from './server/doubleEntryLedger.ts';
 import { ExecutionOrchestrator } from './server/executionOrchestrator.ts';
 import { MarketFeedStore } from './server/marketFeed.ts';
 import { PaperExecutionAdapter } from './server/paperAdapter.ts';
+import { computePortfolioPerformanceSummary } from './server/performanceLedger.ts';
 import { PositionSupervisionEngine } from './server/positionManager.ts';
+import { ReferenceFeedService } from './server/referenceFeeds.ts';
 import { RiskAndOmsEngine } from './server/riskAndOms.ts';
 import {
   createRateLimiter,
@@ -25,7 +28,10 @@ import {
   verifyAuditChain,
   verifyPasscode,
 } from './server/security.ts';
+import { architectSkillDraft } from './server/skillRepository.ts';
+import { SkillRuntimeEngine } from './server/skillRuntime.ts';
 import { StateStore } from './server/store.ts';
+import { TelegramNotifier } from './server/telegramNotifier.ts';
 import {
   createDefaultQualification,
   evaluateLiveSignal,
@@ -50,17 +56,34 @@ import {
   aiProposeOrderSchema,
   amendPositionSchema,
   atieAnalyzeSchema,
+  atieConfigUpdateSchema,
   authPasscodeSchema,
+  automatedUniverseSchema,
   backtestRunSchema,
+  closePositionSchema,
+  conflictPolicySchema,
+  coPilotResolveSchema,
+  demoTopUpSchema,
   emergencyActionSchema,
   environmentSwitchSchema,
+  laserFocusSchema,
+  paperCashflowSchema,
   parseRequestBody,
   partialCloseSchema,
   positionSupervisionConfigSchema,
+  quickCalcSchema,
+  referenceFeedToggleSchema,
   riskPreflightSchema,
+  skillArchitectSchema,
+  skillAutonomySchema,
+  skillEvaluateSchema,
+  skillSaveSchema,
+  skillSelectSchema,
+  skillToggleSchema,
   strategyLifecycleTransitionSchema,
   strategyToggleSchema,
   submitOrderSchema,
+  telegramCommandSchema,
   vaultCredentialsSchema,
 } from './server/validation.ts';
 
@@ -81,7 +104,18 @@ const paperAdapter = new PaperExecutionAdapter(store, marketFeed);
 const riskOms = new RiskAndOmsEngine(store, marketFeed, capitalAdapter, paperAdapter);
 const executionOrchestrator = new ExecutionOrchestrator(store, riskOms);
 const positionSupervision = new PositionSupervisionEngine(store, marketFeed, riskOms);
+const telegramNotifier = new TelegramNotifier();
+const skillRuntime = new SkillRuntimeEngine(
+  store,
+  marketFeed,
+  riskOms,
+  executionOrchestrator,
+  undefined,
+  telegramNotifier
+);
 const aiRegistry = defaultAiRegistry;
+const referenceFeeds = new ReferenceFeedService(marketFeed);
+skillRuntime.setReferenceFeedProvider(() => referenceFeeds.getQuotes());
 
 function mergeBrokerInstruments(incoming: Instrument[]): void {
   const cfdIncoming = incoming.filter(
@@ -178,9 +212,17 @@ function buildSnapshot(): WorkstationSnapshot {
     signals: state.signals,
     orders: state.orders,
     positions: state.positions,
+    ledgerTransactions: state.ledgerTransactions ?? [],
+    performanceSummaries: {
+      PAPER: computePortfolioPerformanceSummary(state, 'PAPER', nowIso),
+      DEMO: computePortfolioPerformanceSummary(state, 'DEMO', nowIso),
+      LIVE: computePortfolioPerformanceSummary(state, 'LIVE', nowIso),
+    },
     outboxCommands: state.outboxCommands ?? [],
     portfolioRisk: riskOms.computePortfolioRiskMetrics(activeEnv),
     intelligenceCycle: state.lastIntelligenceCycle ?? null,
+    skills: skillRuntime.listSkills(),
+    skillRuntime: skillRuntime.getRuntimeState(),
     riskPolicy: state.riskPolicy,
     tradingDefaults: state.tradingDefaults,
     capitalAllocation: state.capitalAllocation,
@@ -204,6 +246,14 @@ function buildSnapshot(): WorkstationSnapshot {
     positionSupervisionConfig: positionSupervision.getConfig(),
     positionSupervisionEvents: state.positionSupervisionEvents ?? [],
     activeTradeDecisions: state.activeTradeDecisions ?? [],
+    syntheticFlow: marketFeed.getAllSyntheticFlow(activeEnv),
+    referenceFeeds: referenceFeeds.getQuotes(),
+    glBatches: state.glBatches ?? [],
+    trialBalance: computeTrialBalance(state.glBatches ?? []),
+    ledgerIntegral: verifyLedgerIntegrity(state.glBatches ?? []).balanced,
+    tradeDossiers: state.tradeDossiers ?? [],
+    coPilotProposals: state.coPilotProposals ?? [],
+    telegramStatus: telegramNotifier.getStatus(),
     aiProviderStatus: aiRegistry.getStatus(),
     serviceHealth: [
       {
@@ -314,6 +364,71 @@ async function startServer() {
       }
     }
   }
+
+  referenceFeeds.start(30_000);
+  telegramNotifier.registerCommandHandlers({
+    getStatusSummary: () => {
+      const env = store.state.activeEnvironment;
+      const acc = store.state.accounts.find((a) => a.environment === env);
+      const openPos = store.state.positions.filter(
+        (p) => p.environment === env && p.status === 'OPEN'
+      );
+      const rt = skillRuntime.getRuntimeState();
+      const integrity = verifyLedgerIntegrity(store.state.glBatches ?? []).balanced;
+      return [
+        `<b>ATHEER PRO [${env}] — LIVE STATUS</b>`,
+        `Equity: <b>$${(acc?.equity ?? 0).toFixed(2)}</b> · Cash: $${(acc?.balance ?? 0).toFixed(2)}`,
+        `Open Positions: <b>${openPos.length}</b> · Daily Pips: <b>${rt.dailyPipsCollected >= 0 ? '+' : ''}${rt.dailyPipsCollected.toFixed(1)}</b>`,
+        `Active Skill: <code>${rt.activeSkillId}</code> (${rt.targetEpic}) · Bot: <b>${rt.isBotActive ? 'RUNNING' : 'PAUSED'}</b>`,
+        `GL Double-Entry Integrity: <b>${integrity ? 'BALANCED (10^8)' : 'REVIEW'}</b>`,
+      ].join('\n');
+    },
+    pauseAllAutomation: async (actor: string) => {
+      skillRuntime.setBotActive(false, actor);
+      store.state.atieConfig.enabled = false;
+      store.state.atieConfig.autoExecute = false;
+      store.save();
+      broadcast({ type: 'SNAPSHOT_UPDATED' });
+      return `Automation PAUSED by ${actor}. All skill & ATIE loops disarmed.`;
+    },
+    flattenAllPositions: async (actor: string) => {
+      const env = store.state.activeEnvironment;
+      const open = store.state.positions.filter((p) => p.environment === env && p.status === 'OPEN');
+      let closedCount = 0;
+      for (const p of open) {
+        try {
+          await riskOms.closePosition(p.positionId, actor);
+          closedCount += 1;
+        } catch {
+          // Continue flattening remaining exposure
+        }
+      }
+      store.save();
+      broadcast({ type: 'SNAPSHOT_UPDATED' });
+      return `Emergency flatten executed by ${actor}: closed ${closedCount}/${open.length} open position(s) in ${env}.`;
+    },
+    topUpDemoAccount: async (amount: number, actor: string) => {
+      const env = store.state.activeEnvironment === 'PAPER' ? 'PAPER' : 'DEMO';
+      const { account, batch } = riskOms.postDemoTopUp({
+        environment: env,
+        amountUsd: amount,
+        actor,
+      });
+      broadcast({ type: 'SNAPSHOT_UPDATED' });
+      return `Credited +$${amount.toFixed(2)} to ${account.accountName} (GL Batch ${batch.batchId}, Equity $${account.equity.toFixed(2)}).`;
+    },
+    resolveCoPilotProposal: async (proposalId, decision, actor) => {
+      const mapped = decision === 'HALF' ? 'APPROVE_HALF' : decision;
+      const res = await skillRuntime.resolveCoPilotProposal(proposalId, mapped, actor);
+      broadcast({ type: 'SNAPSHOT_UPDATED' });
+      if (res.executed) {
+        return `Co-Pilot proposal ${proposalId} (${mapped}) executed successfully.`;
+      }
+      return res.error
+        ? `Co-Pilot proposal ${proposalId}: ${res.error}`
+        : `Co-Pilot proposal ${proposalId} updated to ${res.proposal.status}.`;
+    },
+  });
 
   wss.on('connection', (ws, req) => {
     const protocolHeader = req.headers['sec-websocket-protocol'];
@@ -431,7 +546,7 @@ async function startServer() {
         ...balancedEpics,
         ...store.state.instruments.map((i) => i.brokerEpic),
       ])
-    ).slice(0, 40);
+    ).slice(0, 120);
     if (epics.length === 0) return [];
 
     capitalAdapter.connectStreaming(environment, epics, (tick) => {
@@ -456,6 +571,9 @@ async function startServer() {
         riskOms.refreshAccountMarkToMarket();
         positionSupervision
           .evaluatePositionTick(store.state.activeEnvironment, tick.brokerEpic)
+          .catch(() => {});
+        skillRuntime
+          .monitorPingPongTick(store.state.activeEnvironment, tick.brokerEpic)
           .catch(() => {});
         broadcast({
           type: 'TICK',
@@ -1358,6 +1476,12 @@ async function startServer() {
     store.state.activeEnvironment = environment;
     store.state.activeMode =
       environment === 'LIVE' ? 'CAPITAL_LIVE' : environment === 'PAPER' ? 'PAPER_SIM' : 'CAPITAL_DEMO';
+    if (!store.state.atieConfig.automatedEpicsByEnv) {
+      store.state.atieConfig.automatedEpicsByEnv = { PAPER: [], DEMO: [], LIVE: [] };
+    }
+    store.state.atieConfig.monitoredEpics = [
+      ...(store.state.atieConfig.automatedEpicsByEnv[environment] ?? []),
+    ];
     const feedEnv: CapitalEnvironment = environment === 'LIVE' ? 'LIVE' : 'DEMO';
     if (capitalAdapter.hasActiveSession(feedEnv)) {
       try {
@@ -1413,6 +1537,51 @@ async function startServer() {
     store.save();
     broadcast({ type: 'SNAPSHOT_UPDATED' });
     res.json({ account });
+  });
+
+  app.post('/api/v1/paper/cashflow', requireOperatorAuth, (req, res) => {
+    const parsed = parseRequestBody(paperCashflowSchema, req, res);
+    if (!parsed) return;
+    try {
+      const { account, record } = paperAdapter.applyCashflow(parsed.type, parsed.amount, parsed.note);
+      const sess = (req as Request & { operatorSession?: PersistedSessionRecord }).operatorSession;
+      store.appendAudit({
+        actor: sess?.actor || 'Owner',
+        domain: 'OMS',
+        environment: 'PAPER',
+        action: parsed.type === 'DEPOSIT' ? 'PAPER_DEPOSIT' : 'PAPER_WITHDRAWAL',
+        correlationId: record.txId,
+        summary: `${parsed.type} $${parsed.amount.toFixed(2)} on PAPER (${record.note})`,
+      });
+      store.save();
+      broadcast({ type: 'SNAPSHOT_UPDATED' });
+      res.json({ account, record });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Paper cashflow failed' });
+    }
+  });
+
+  app.post('/api/v1/ledger/sync', requireOperatorAuth, async (_req, res) => {
+    const env = store.state.activeEnvironment;
+    if (env === 'PAPER') {
+      await riskOms.reconcileBrokerState('PAPER');
+      broadcast({ type: 'SNAPSHOT_UPDATED' });
+      res.json({ ok: true, environment: env, inserted: 0 });
+      return;
+    }
+    if (!capitalAdapter.hasActiveSession(env)) {
+      res.status(400).json({ error: `Capital.com ${env} session inactive` });
+      return;
+    }
+    try {
+      const result = await riskOms.syncBrokerLedgerTransactions(env);
+      await riskOms.reconcileBrokerState(env);
+      store.save();
+      broadcast({ type: 'SNAPSHOT_UPDATED' });
+      res.json({ ok: true, environment: env, inserted: result.inserted });
+    } catch (err) {
+      res.status(502).json({ error: err instanceof Error ? err.message : 'Ledger sync failed' });
+    }
   });
 
   // --- Historical Audit Only: Internal Authorization Agreements Retired (ADR-001) ---
@@ -1567,11 +1736,18 @@ async function startServer() {
   });
 
   app.post('/api/v1/positions/:positionId/close', requireOperatorAuth, async (req, res) => {
+    const bodyObj = req.body && typeof req.body === 'object' ? req.body : {};
+    const parsed = closePositionSchema.safeParse(bodyObj);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid close request' });
+      return;
+    }
     try {
       const sess = (req as Request & { operatorSession?: PersistedSessionRecord }).operatorSession;
       const pos = await riskOms.closePosition(
         String(req.params.positionId),
-        sess?.actor || 'Owner'
+        sess?.actor || 'Owner',
+        { idempotencyKey: parsed.data.idempotencyKey }
       );
       broadcast({ type: 'SNAPSHOT_UPDATED' });
       res.json({ position: pos });
@@ -1589,7 +1765,8 @@ async function startServer() {
         String(req.params.positionId),
         parsed.stopLoss,
         parsed.takeProfit,
-        sess?.actor || 'Owner'
+        sess?.actor || 'Owner',
+        { idempotencyKey: parsed.idempotencyKey }
       );
       broadcast({ type: 'SNAPSHOT_UPDATED' });
       res.json({ position: pos });
@@ -2096,6 +2273,14 @@ async function startServer() {
       const brief = await aiRegistry.generateBrief(analysis);
       res.json({ brief, analysisId: analysis.analysisId });
     } catch (err) {
+      if (err instanceof GeminiApiError) {
+        res.status(err.httpStatus).json({
+          error: err.message,
+          code: err.geminiStatus,
+          retryDelay: err.retryDelay,
+        });
+        return;
+      }
       const message = err instanceof Error ? err.message : 'AI brief generation failed';
       res.status(message.includes('GEMINI_API_KEY') ? 400 : 502).json({ error: message });
     }
@@ -2147,52 +2332,96 @@ async function startServer() {
     }
   });
 
-  app.put('/api/v1/ai/config', requireOperatorAuth, (req, res) => {
-    const body = (req.body ?? {}) as Partial<{
-      enabled: boolean;
-      autoExecute: boolean;
-      activeTradeManagementEnabled: boolean;
-      resolution: CandleResolution;
-      maxConcurrentPositions: number;
-      cooldownMinutes: number;
-      monitoredEpics: string[];
-    }>;
+  app.put('/api/v1/ai/universe', requireOperatorAuth, (req, res) => {
+    const parsed = parseRequestBody(automatedUniverseSchema, req, res);
+    if (!parsed) return;
     const cfg = store.state.atieConfig;
-    const allowedResolutions: CandleResolution[] = [
-      'MINUTE',
-      'MINUTE_5',
-      'MINUTE_15',
-      'HOUR',
-      'HOUR_4',
-      'DAY',
-    ];
-    if (typeof body.enabled === 'boolean') cfg.enabled = body.enabled;
-    if (typeof body.autoExecute === 'boolean') cfg.autoExecute = body.autoExecute;
-    if (typeof body.activeTradeManagementEnabled === 'boolean') {
-      cfg.activeTradeManagementEnabled = body.activeTradeManagementEnabled;
+    if (!cfg.automatedEpicsByEnv) {
+      cfg.automatedEpicsByEnv = { PAPER: [], DEMO: [], LIVE: [] };
     }
-    if (body.resolution && allowedResolutions.includes(body.resolution)) {
-      cfg.resolution = body.resolution;
+    const targetEnv = parsed.environment ?? store.state.activeEnvironment;
+    const prevEpics = [...(cfg.automatedEpicsByEnv[targetEnv] ?? [])];
+    const nextEpics = [...parsed.epics];
+    cfg.automatedEpicsByEnv[targetEnv] = nextEpics;
+    if (targetEnv === store.state.activeEnvironment) {
+      cfg.monitoredEpics = [...nextEpics];
     }
-    if (typeof body.maxConcurrentPositions === 'number') {
-      if (!Number.isInteger(body.maxConcurrentPositions) || body.maxConcurrentPositions < 1 || body.maxConcurrentPositions > 10) {
-        res.status(400).json({ error: 'maxConcurrentPositions must be an integer between 1 and 10' });
-        return;
+    if (
+      targetEnv !== 'PAPER' &&
+      targetEnv === store.state.activeEnvironment &&
+      capitalAdapter.hasActiveSession(targetEnv)
+    ) {
+      startCapitalStream(targetEnv);
+    }
+
+    const sess = (req as Request & { operatorSession?: PersistedSessionRecord }).operatorSession;
+    const actor = sess?.actor || 'Owner';
+    store.appendAudit({
+      actor,
+      domain: 'CONFIG',
+      environment: targetEnv,
+      action: 'AUTOMATED_UNIVERSE_UPDATED',
+      correlationId: `univ-${Date.now()}`,
+      summary: `${targetEnv} Automated Trading Universe updated (${nextEpics.length} epics: ${
+        nextEpics.length > 0 ? nextEpics.join(', ') : 'EMPTY — automated new entries paused'
+      })`,
+    });
+    store.state.configRevisions.unshift({
+      revisionId: `cfg-${crypto.randomBytes(4).toString('hex')}`,
+      scope: 'AUTOMATED_UNIVERSE',
+      environment: targetEnv,
+      version: store.state.configRevisions.length + 1,
+      summary: `${targetEnv} Automated Universe set to ${
+        nextEpics.length > 0 ? `${nextEpics.length} instruments (${nextEpics.join(', ')})` : '0 instruments (paused)'
+      }`,
+      changedKeys: [`automatedEpicsByEnv.${targetEnv}`],
+      previousSnapshot: { epics: prevEpics },
+      nextSnapshot: { epics: nextEpics },
+      appliedBy: actor,
+      appliedAt: new Date().toISOString(),
+    });
+    store.save();
+    broadcast({ type: 'SNAPSHOT_UPDATED' });
+    res.json({ environment: targetEnv, epics: nextEpics, atieConfig: cfg });
+  });
+
+  app.put('/api/v1/ai/config', requireOperatorAuth, (req, res) => {
+    const parsed = parseRequestBody(atieConfigUpdateSchema, req, res);
+    if (!parsed) return;
+    const cfg = store.state.atieConfig;
+    if (!cfg.automatedEpicsByEnv) {
+      cfg.automatedEpicsByEnv = { PAPER: [], DEMO: [], LIVE: [] };
+    }
+    if (typeof parsed.enabled === 'boolean') cfg.enabled = parsed.enabled;
+    if (typeof parsed.autoExecute === 'boolean') cfg.autoExecute = parsed.autoExecute;
+    if (typeof parsed.activeTradeManagementEnabled === 'boolean') {
+      cfg.activeTradeManagementEnabled = parsed.activeTradeManagementEnabled;
+    }
+    if (parsed.resolution) cfg.resolution = parsed.resolution;
+    if (typeof parsed.maxConcurrentPositions === 'number') {
+      cfg.maxConcurrentPositions = parsed.maxConcurrentPositions;
+    }
+    if (typeof parsed.cooldownMinutes === 'number') {
+      cfg.cooldownMinutes = Math.round(parsed.cooldownMinutes);
+    }
+    if (parsed.automatedEpicsByEnv) {
+      for (const envKey of ['PAPER', 'DEMO', 'LIVE'] as const) {
+        const list = parsed.automatedEpicsByEnv[envKey];
+        if (Array.isArray(list)) {
+          cfg.automatedEpicsByEnv[envKey] = Array.from(
+            new Set(list.map((e) => String(e).trim().toUpperCase()).filter(Boolean))
+          );
+        }
       }
-      cfg.maxConcurrentPositions = body.maxConcurrentPositions;
     }
-    if (typeof body.cooldownMinutes === 'number') {
-      if (!Number.isFinite(body.cooldownMinutes) || body.cooldownMinutes < 1 || body.cooldownMinutes > 240) {
-        res.status(400).json({ error: 'cooldownMinutes must be between 1 and 240' });
-        return;
-      }
-      cfg.cooldownMinutes = Math.round(body.cooldownMinutes);
+    if (Array.isArray(parsed.monitoredEpics)) {
+      const targetEnv = parsed.environment ?? store.state.activeEnvironment;
+      cfg.automatedEpicsByEnv[targetEnv] = Array.from(
+        new Set(parsed.monitoredEpics.map((e) => String(e).trim().toUpperCase()).filter(Boolean))
+      );
     }
-    if (Array.isArray(body.monitoredEpics)) {
-      cfg.monitoredEpics = Array.from(
-        new Set(body.monitoredEpics.map((e) => String(e).trim().toUpperCase()).filter(Boolean))
-      ).slice(0, 12);
-    }
+    cfg.monitoredEpics = [...(cfg.automatedEpicsByEnv[store.state.activeEnvironment] ?? [])];
+
     store.appendAudit({
       actor: 'Owner',
       domain: 'CONFIG',
@@ -2201,7 +2430,7 @@ async function startServer() {
       correlationId: `atie-cfg-${Date.now()}`,
       summary: `ATIE autonomous engine ${cfg.enabled ? 'ENABLED' : 'PAUSED'} · Auto-Trade ${
         cfg.autoExecute ? 'ON' : 'OFF'
-      } · ActiveMgmt ${cfg.activeTradeManagementEnabled !== false ? 'ON' : 'OFF'} · ${cfg.resolution} · Max concurrent ${cfg.maxConcurrentPositions}`,
+      } · ActiveMgmt ${cfg.activeTradeManagementEnabled !== false ? 'ON' : 'OFF'} · ${cfg.resolution} · Max concurrent ${cfg.maxConcurrentPositions} · ${store.state.activeEnvironment} Universe (${cfg.monitoredEpics.length})`,
     });
     store.save();
     broadcast({ type: 'SNAPSHOT_UPDATED' });
@@ -2229,6 +2458,306 @@ async function startServer() {
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'ATIE autonomous cycle failed' });
     }
+  });
+
+  // --- Plug-and-Play Skills & Ping-Pong Wave Engine ---
+  app.get('/api/v1/skills', requireOperatorAuth, (_req, res) => {
+    res.json({
+      skills: skillRuntime.listSkills(),
+      runtime: skillRuntime.getRuntimeState(),
+    });
+  });
+
+  app.get('/api/v1/skills/:skillId', requireOperatorAuth, (req, res) => {
+    try {
+      const skill = skillRuntime.getSkill(req.params.skillId);
+      res.json({ skill });
+    } catch (err) {
+      res.status(404).json({ error: err instanceof Error ? err.message : 'Skill not found' });
+    }
+  });
+
+  app.put('/api/v1/skills/:skillId', requireOperatorAuth, (req, res) => {
+    const parsed = parseRequestBody(skillSaveSchema, req, res);
+    if (!parsed) return;
+    try {
+      const skill = skillRuntime.saveSkill(req.params.skillId, parsed.content, 'Owner');
+      broadcast({ type: 'SNAPSHOT_UPDATED' });
+      res.json({ skill, skills: skillRuntime.listSkills() });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to save skill' });
+    }
+  });
+
+  app.post('/api/v1/skills/select', requireOperatorAuth, (req, res) => {
+    const parsed = parseRequestBody(skillSelectSchema, req, res);
+    if (!parsed) return;
+    try {
+      const runtime = skillRuntime.selectSkill(parsed, 'Owner');
+      broadcast({ type: 'SNAPSHOT_UPDATED' });
+      res.json({ runtime });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to select skill' });
+    }
+  });
+
+  app.post('/api/v1/skills/toggle', requireOperatorAuth, (req, res) => {
+    const parsed = parseRequestBody(skillToggleSchema, req, res);
+    if (!parsed) return;
+    const runtime = skillRuntime.setBotActive(parsed.isBotActive, 'Owner');
+    broadcast({ type: 'SNAPSHOT_UPDATED' });
+    res.json({ runtime });
+  });
+
+  app.post('/api/v1/skills/evaluate', requireOperatorAuth, async (req, res) => {
+    const parsed = parseRequestBody(skillEvaluateSchema, req, res);
+    if (!parsed) return;
+    try {
+      const env = store.state.activeEnvironment;
+      const feedEnv: CapitalEnvironment = env === 'LIVE' ? 'LIVE' : 'DEMO';
+      const rt = skillRuntime.getRuntimeState();
+      const targetEpic = (parsed.epic ?? rt.targetEpic ?? 'OIL_CRUDE').toUpperCase();
+      const resTf: CandleResolution =
+        parsed.resolution ?? (rt.activeSkillId === 'usoil_pingpong' ? 'MINUTE' : 'MINUTE_15');
+
+      if (capitalAdapter.hasActiveSession(feedEnv)) {
+        try {
+          const detail = await capitalAdapter.fetchMarketDetail(feedEnv, targetEpic);
+          mergeBrokerInstruments([detail.instrument]);
+          if (detail.quote) {
+            marketFeed.upsertQuote(feedEnv, detail.quote);
+            if (env === 'PAPER') {
+              marketFeed.upsertQuote('PAPER', { ...detail.quote, source: 'PAPER_SIM' });
+            }
+          }
+          const fetchedCandles = await capitalAdapter.fetchPrices(feedEnv, targetEpic, resTf, 60);
+          fetchedCandles.sort((a, b) => Date.parse(a.timestamp) - Date.parse(b.timestamp));
+          marketFeed.setCandles(feedEnv, targetEpic, resTf, fetchedCandles);
+        } catch {
+          // Proceed with cached feed if transient broker poll error occurs
+        }
+      }
+
+      const preferGemini =
+        parsed.preferGemini ?? aiRegistry.getActiveProvider().providerId === 'GEMINI_SDK';
+      const result = await skillRuntime.evaluateCycle({
+        environment: env,
+        epic: targetEpic,
+        resolution: resTf,
+        executeSignal: Boolean(parsed.executeSignal),
+        preferGemini,
+        actor: 'Owner',
+      });
+      broadcast({ type: 'SNAPSHOT_UPDATED' });
+      res.json(result);
+    } catch (err) {
+      if (err instanceof GeminiApiError) {
+        res.status(err.httpStatus).json({
+          error: err.message,
+          code: err.geminiStatus,
+          retryDelay: err.retryDelay,
+        });
+        return;
+      }
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Skill evaluation failed' });
+    }
+  });
+
+  // --- v4.0.0 Institutional Workstation Controls, GL, Dossiers & Telegram Gateway ---
+  app.post('/api/v1/accounts/demo-topup', requireOperatorAuth, (req, res) => {
+    const parsed = parseRequestBody(demoTopUpSchema, req, res);
+    if (!parsed) return;
+    try {
+      const sess = (req as Request & { operatorSession?: PersistedSessionRecord }).operatorSession;
+      const result = riskOms.postDemoTopUp({
+        environment: parsed.environment,
+        amountUsd: parsed.amountUsd,
+        accountId: parsed.accountId,
+        note: parsed.note,
+        actor: sess?.actor || 'Owner',
+      });
+      broadcast({ type: 'SNAPSHOT_UPDATED' });
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Demo top-up failed' });
+    }
+  });
+
+  app.post('/api/v1/risk/quickcalc', requireOperatorAuth, (req, res) => {
+    const parsed = parseRequestBody(quickCalcSchema, req, res);
+    if (!parsed) return;
+    try {
+      const env = parsed.environment ?? store.state.activeEnvironment;
+      const accountId =
+        parsed.accountId ??
+        store.state.accounts.find((a) => a.environment === env)?.accountId ??
+        '';
+      const preview = riskOms.computeQuickCalcPreview({
+        environment: env,
+        accountId,
+        epic: parsed.epic.toUpperCase(),
+        direction: parsed.direction,
+        riskMode: parsed.riskMode,
+        riskValue: parsed.riskValue,
+        entryPrice: parsed.entryPrice,
+        stopLoss: parsed.stopLoss,
+        takeProfit: parsed.takeProfit,
+      });
+      res.json({ preview });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'QuickCalc failed' });
+    }
+  });
+
+  app.post('/api/v1/skills/architect', requireOperatorAuth, async (req, res) => {
+    const parsed = parseRequestBody(skillArchitectSchema, req, res);
+    if (!parsed) return;
+    try {
+      const draft = await architectSkillDraft(parsed);
+      res.json(draft);
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Skill Architect failed' });
+    }
+  });
+
+  app.post('/api/v1/skills/autonomy', requireOperatorAuth, (req, res) => {
+    const parsed = parseRequestBody(skillAutonomySchema, req, res);
+    if (!parsed) return;
+    try {
+      const sess = (req as Request & { operatorSession?: PersistedSessionRecord }).operatorSession;
+      const skill = skillRuntime.setSkillAutonomy(
+        parsed.skillId,
+        parsed.autonomyMode,
+        sess?.actor || 'Owner'
+      );
+      broadcast({ type: 'SNAPSHOT_UPDATED' });
+      res.json({ skill, skills: skillRuntime.listSkills() });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Autonomy update failed' });
+    }
+  });
+
+  app.post('/api/v1/skills/conflict-policy', requireOperatorAuth, (req, res) => {
+    const parsed = parseRequestBody(conflictPolicySchema, req, res);
+    if (!parsed) return;
+    const sess = (req as Request & { operatorSession?: PersistedSessionRecord }).operatorSession;
+    const runtime = skillRuntime.setConflictPolicy(parsed.conflictPolicy, sess?.actor || 'Owner');
+    broadcast({ type: 'SNAPSHOT_UPDATED' });
+    res.json({ runtime });
+  });
+
+  app.post('/api/v1/skills/laser-focus', requireOperatorAuth, (req, res) => {
+    const parsed = parseRequestBody(laserFocusSchema, req, res);
+    if (!parsed) return;
+    const sess = (req as Request & { operatorSession?: PersistedSessionRecord }).operatorSession;
+    const runtime = skillRuntime.setLaserFocus(
+      parsed.enabled,
+      parsed.epic,
+      sess?.actor || 'Owner'
+    );
+    broadcast({ type: 'SNAPSHOT_UPDATED' });
+    res.json({ runtime });
+  });
+
+  app.post('/api/v1/copilot/:proposalId/resolve', requireOperatorAuth, async (req, res) => {
+    const parsed = parseRequestBody(coPilotResolveSchema, req, res);
+    if (!parsed) return;
+    try {
+      const sess = (req as Request & { operatorSession?: PersistedSessionRecord }).operatorSession;
+      const result = await skillRuntime.resolveCoPilotProposal(
+        String(req.params.proposalId),
+        parsed.decision,
+        sess?.actor || 'Owner'
+      );
+      broadcast({ type: 'SNAPSHOT_UPDATED' });
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Co-Pilot resolve failed' });
+    }
+  });
+
+  app.post('/api/v1/telegram/command', requireOperatorAuth, async (req, res) => {
+    const parsed = parseRequestBody(telegramCommandSchema, req, res);
+    if (!parsed) return;
+    try {
+      const sess = (req as Request & { operatorSession?: PersistedSessionRecord }).operatorSession;
+      const result = await telegramNotifier.handleIncomingCommand(
+        parsed.command,
+        sess?.actor || 'Owner'
+      );
+      broadcast({ type: 'SNAPSHOT_UPDATED' });
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Telegram command failed' });
+    }
+  });
+
+  app.post('/api/v1/telegram/webhook', async (req, res) => {
+    const webhookSecret = process.env.TELEGRAM_WEBHOOK_SECRET?.trim();
+    const headerSecret = String(req.headers['x-telegram-bot-api-secret-token'] ?? '');
+    if (webhookSecret) {
+      const a = Buffer.from(headerSecret);
+      const b = Buffer.from(webhookSecret);
+      if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+        res.status(401).json({ error: 'Invalid Telegram webhook secret token' });
+        return;
+      }
+    } else {
+      const configuredChatId = process.env.TELEGRAM_CHAT_ID?.trim();
+      const bodyObj = (req.body ?? {}) as {
+        message?: { chat?: { id?: number | string }; text?: string };
+        callback_query?: { message?: { chat?: { id?: number | string } }; data?: string };
+      };
+      const incomingChatId = String(
+        bodyObj.callback_query?.message?.chat?.id ?? bodyObj.message?.chat?.id ?? ''
+      );
+      if (!configuredChatId || incomingChatId !== configuredChatId) {
+        res.status(403).json({ error: 'Unauthorized Telegram webhook chat context' });
+        return;
+      }
+    }
+
+    const update = (req.body ?? {}) as {
+      message?: { text?: string; from?: { username?: string } };
+      callback_query?: { data?: string; from?: { username?: string } };
+    };
+    const rawCmd = update.callback_query?.data ?? update.message?.text ?? '';
+    const actor = update.callback_query?.from?.username ?? update.message?.from?.username ?? 'TelegramWebhook';
+    if (!rawCmd) {
+      res.json({ ok: true, ignored: true });
+      return;
+    }
+    const result = await telegramNotifier.handleIncomingCommand(rawCmd, actor);
+    broadcast({ type: 'SNAPSHOT_UPDATED' });
+    res.json(result);
+  });
+
+  app.get('/api/v1/ledger/trial-balance', requireOperatorAuth, (_req, res) => {
+    const batches = store.state.glBatches ?? [];
+    res.json({
+      trialBalance: computeTrialBalance(batches),
+      integrity: verifyLedgerIntegrity(batches),
+      batches,
+    });
+  });
+
+  app.get('/api/v1/dossiers', requireOperatorAuth, (_req, res) => {
+    res.json({ dossiers: store.state.tradeDossiers ?? [] });
+  });
+
+  app.post('/api/v1/reference-feeds/toggle', requireOperatorAuth, async (req, res) => {
+    const parsed = parseRequestBody(referenceFeedToggleSchema, req, res);
+    if (!parsed) return;
+    referenceFeeds.setEnabled(parsed.enabled);
+    const quotes = await referenceFeeds.refreshFeeds(store.state.activeEnvironment);
+    broadcast({ type: 'SNAPSHOT_UPDATED' });
+    res.json({ enabled: referenceFeeds.isEnabled(), quotes });
+  });
+
+  app.post('/api/v1/reference-feeds/refresh', requireOperatorAuth, async (_req, res) => {
+    const quotes = await referenceFeeds.refreshFeeds(store.state.activeEnvironment);
+    broadcast({ type: 'SNAPSHOT_UPDATED' });
+    res.json({ enabled: referenceFeeds.isEnabled(), quotes });
   });
 
   app.post('/api/v1/leverage/sync-broker', requireOperatorAuth, async (_req, res) => {
@@ -2925,10 +3454,19 @@ async function startServer() {
       }
 
       const activeAccount = store.state.accounts.find((a) => a.environment === env);
+      const allowedUniverse = store.state.atieConfig.automatedEpicsByEnv?.[env] ?? [];
+      if (allowedUniverse.length === 0) {
+        if (stateChanged) {
+          store.save();
+          broadcast({ type: 'SNAPSHOT_UPDATED' });
+        }
+        return;
+      }
 
       for (const strat of store.state.strategies) {
         if (!strat.armedEnvironments.includes(env)) continue;
         for (const epic of strat.assignedEpics) {
+          if (!allowedUniverse.includes(epic.toUpperCase())) continue;
           const inst = store.state.instruments.find((i) => i.brokerEpic === epic);
           const quote = marketFeed.getQuote(env, epic);
           if (!inst || !quote) continue;
@@ -3082,18 +3620,21 @@ async function startServer() {
 
       const candidateEpics = Array.from(
         new Set(
-          cfg.monitoredEpics.length > 0
-            ? cfg.monitoredEpics
-            : [
-                ...store.state.instruments.filter((i) => i.inWatchlist).map((i) => i.brokerEpic),
-                'GOLD',
-                'BTCUSD',
-                'EURUSD',
-                'US500',
-                'OIL_CRUDE',
-              ]
+          (cfg.automatedEpicsByEnv?.[env] ?? [])
+            .map((e) => String(e).trim().toUpperCase())
+            .filter(Boolean)
         )
-      ).slice(0, 8);
+      );
+
+      if (candidateEpics.length === 0) {
+        store.save();
+        broadcast({ type: 'SNAPSHOT_UPDATED' });
+        return {
+          executed: 0,
+          evaluated: 0,
+          skipped: `Owner Automated Universe for ${env} is empty — no automated new entries permitted (open positions supervised)`,
+        };
+      }
 
       const higherRes: CandleResolution =
         cfg.resolution === 'MINUTE' || cfg.resolution === 'MINUTE_5' || cfg.resolution === 'MINUTE_15'
@@ -3272,6 +3813,55 @@ async function startServer() {
       // Tolerate transient poll failures
     });
   }, 25_000);
+
+  // Plug-and-Play Skill Loop (runs when skillRuntime.isBotActive is enabled)
+  let isRunningSkillLoop = false;
+  setInterval(async () => {
+    if (isRunningSkillLoop) return;
+    const rt = skillRuntime.getRuntimeState();
+    if (!rt.isBotActive) return;
+    const env = store.state.activeEnvironment;
+    const feedEnv: CapitalEnvironment = env === 'LIVE' ? 'LIVE' : 'DEMO';
+    if (!capitalAdapter.hasActiveSession(feedEnv) && env !== 'PAPER') return;
+
+    isRunningSkillLoop = true;
+    try {
+      const resTf: CandleResolution = rt.activeSkillId === 'usoil_pingpong' ? 'MINUTE' : 'MINUTE_15';
+      if (capitalAdapter.hasActiveSession(feedEnv)) {
+        try {
+          const detail = await capitalAdapter.fetchMarketDetail(feedEnv, rt.targetEpic);
+          mergeBrokerInstruments([detail.instrument]);
+          if (detail.quote) {
+            marketFeed.upsertQuote(feedEnv, detail.quote);
+            if (env === 'PAPER') {
+              marketFeed.upsertQuote('PAPER', { ...detail.quote, source: 'PAPER_SIM' });
+            }
+          }
+          const candles = await capitalAdapter.fetchPrices(feedEnv, rt.targetEpic, resTf, 55);
+          candles.sort((a, b) => Date.parse(a.timestamp) - Date.parse(b.timestamp));
+          marketFeed.setCandles(feedEnv, rt.targetEpic, resTf, candles);
+        } catch {
+          // Continue with cached candles if rate limited
+        }
+      }
+      await skillRuntime.monitorPingPongTick(env, rt.targetEpic);
+      // Protected by LocalAIGatekeeper (60s cooldown + spread + OB/FVG/Pivot proximity + 1h 429 Auto-Fallback)
+      const preferGemini = aiRegistry.getActiveProvider().providerId === 'GEMINI_SDK';
+      await skillRuntime.evaluateCycle({
+        environment: env,
+        epic: rt.targetEpic,
+        resolution: resTf,
+        executeSignal: true,
+        preferGemini,
+        actor: `SKILL_BOT:${rt.activeSkillId}`,
+      });
+      broadcast({ type: 'SNAPSHOT_UPDATED' });
+    } catch {
+      // Preserve loop stability across transient errors
+    } finally {
+      isRunningSkillLoop = false;
+    }
+  }, 8_000);
 
   // Mount Vite middleware in development, static dist in production
   if (process.env.NODE_ENV !== 'production') {

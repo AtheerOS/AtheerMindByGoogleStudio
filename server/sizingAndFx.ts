@@ -1,4 +1,4 @@
-import type { Instrument, LeverageMarginConfig, MarketQuote } from './types.ts';
+import type { Instrument, LeverageMarginConfig, MarketQuote, RiskSizingDiagnostics } from './types.ts';
 
 export interface StrictFxRateResult {
   status: 'AVAILABLE' | 'STALE' | 'UNAVAILABLE';
@@ -391,3 +391,119 @@ export function computeMaxCompliantOrderSize(
     bindingConstraint,
   };
 }
+
+export function computeSmallAccountSizingDiagnostics(params: {
+  equity: number;
+  executablePrice: number;
+  contractSize: number;
+  quoteToAccountRate: number;
+  stopDistance: number;
+  spreadPerUnit?: number;
+  includeSpreadInRisk?: boolean;
+  effectiveMaxRiskPerTradePct: number;
+  effectiveMarginFactor: number;
+  maxPortfolioExposurePct: number;
+  marginReserveMinPct: number;
+  assetClassBudgetPct: number;
+  minDealSize: number;
+  sizeIncrement: number;
+  sizingResult: CompliantOrderSizeResult;
+}): RiskSizingDiagnostics {
+  const {
+    equity,
+    executablePrice,
+    contractSize,
+    quoteToAccountRate,
+    stopDistance,
+    spreadPerUnit = 0,
+    includeSpreadInRisk = false,
+    effectiveMaxRiskPerTradePct,
+    effectiveMarginFactor,
+    maxPortfolioExposurePct,
+    marginReserveMinPct,
+    assetClassBudgetPct,
+    minDealSize,
+    sizeIncrement,
+    sizingResult,
+  } = params;
+
+  const safeMinDeal = Math.max(1e-6, minDealSize || 0.01);
+  const unitNotional =
+    executablePrice > 0 && contractSize > 0 && quoteToAccountRate > 0
+      ? executablePrice * contractSize * quoteToAccountRate
+      : 0;
+  const safeMarginFactor = Math.max(0.0001, effectiveMarginFactor);
+  const unitMargin = unitNotional * safeMarginFactor;
+  const unitSpreadAllowance = includeSpreadInRisk
+    ? Math.max(0, spreadPerUnit) * contractSize * quoteToAccountRate
+    : 0;
+  const riskPerUnit =
+    stopDistance > 0
+      ? stopDistance * contractSize * quoteToAccountRate + unitSpreadAllowance
+      : unitMargin;
+
+  const minDealNotional = Number((safeMinDeal * unitNotional).toFixed(4));
+  const minDealMargin = Number((safeMinDeal * unitMargin).toFixed(4));
+  const minDealRiskCash = Number((safeMinDeal * riskPerUnit).toFixed(4));
+
+  const reqEqRisk =
+    effectiveMaxRiskPerTradePct > 0
+      ? minDealRiskCash / (effectiveMaxRiskPerTradePct / 100)
+      : Infinity;
+  const reqEqExp =
+    maxPortfolioExposurePct > 0
+      ? minDealNotional / (maxPortfolioExposurePct / 100)
+      : Infinity;
+  const deployableMarginPct = Math.max(0.01, 100 - Math.min(99.99, Math.max(0, marginReserveMinPct)));
+  const reqEqMargin = minDealMargin / (deployableMarginPct / 100);
+  const reqEqAlloc =
+    assetClassBudgetPct > 0 ? minDealMargin / (assetClassBudgetPct / 100) : Infinity;
+
+  const candidates = [reqEqRisk, reqEqExp, reqEqMargin, reqEqAlloc].filter((v) =>
+    Number.isFinite(v)
+  );
+  const minimumEquityForMinDealPolicy =
+    candidates.length > 0 ? Number(Math.max(...candidates).toFixed(2)) : 0;
+
+  const smallAccountFeasible =
+    sizingResult.recommendedSize >= safeMinDeal - 1e-9 && equity > 0;
+
+  const roundCap = (val: number) =>
+    Number.isFinite(val) ? Number(Math.max(0, val).toFixed(6)) : 999999;
+
+  let diagnosticMessage: string;
+  if (smallAccountFeasible) {
+    diagnosticMessage = `Broker min deal (${safeMinDeal}) fits policy caps on $${equity.toFixed(
+      2
+    )} equity (min margin $${minDealMargin.toFixed(2)}, min stop risk $${minDealRiskCash.toFixed(
+      2
+    )}; max compliant size ${sizingResult.recommendedSize}, bound by ${sizingResult.bindingConstraint}).`;
+  } else {
+    diagnosticMessage = `Broker min deal (${safeMinDeal}) requires $${minDealMargin.toFixed(
+      2
+    )} margin, $${minDealNotional.toFixed(2)} notional, and $${minDealRiskCash.toFixed(
+      2
+    )} stop risk — current $${equity.toFixed(
+      2
+    )} equity needs ~$${minimumEquityForMinDealPolicy.toFixed(
+      2
+    )} under active policy (${sizingResult.bindingConstraint} ceiling; max compliant size ${sizingResult.recommendedSize} < min ${safeMinDeal}). Risk limits are never rounded upward.`;
+  }
+
+  return {
+    maxByRisk: roundCap(sizingResult.maxByRisk),
+    maxByExposure: roundCap(sizingResult.maxByExposure),
+    maxByMargin: roundCap(sizingResult.maxByMargin),
+    maxByAllocation: roundCap(sizingResult.maxByAllocation),
+    bindingConstraint: sizingResult.bindingConstraint,
+    minDealSize: safeMinDeal,
+    sizeIncrement: Math.max(1e-6, sizeIncrement || safeMinDeal),
+    minDealMargin,
+    minDealNotional,
+    minDealRiskCash,
+    minimumEquityForMinDealPolicy,
+    smallAccountFeasible,
+    diagnosticMessage,
+  };
+}
+

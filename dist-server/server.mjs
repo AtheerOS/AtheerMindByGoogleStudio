@@ -1,14 +1,14 @@
 // server.ts
-import crypto11 from "crypto";
+import crypto15 from "crypto";
 import dotenv from "dotenv";
 import express from "express";
 import http from "http";
-import path3 from "path";
+import path4 from "path";
 import { createServer as createViteServer } from "vite";
 import { WebSocket as WebSocket2, WebSocketServer } from "ws";
 
 // server/aiProvider.ts
-import { GoogleGenAI, Type } from "@google/genai";
+import { GoogleGenAI, ThinkingLevel, Type } from "@google/genai";
 import { z } from "zod";
 var geminiBriefResponseSchema = z.object({
   executiveSummary: z.string().min(1),
@@ -20,10 +20,99 @@ var geminiBriefResponseSchema = z.object({
     "STAND_DOWN"
   ])
 });
+var GeminiApiError = class extends Error {
+  constructor(message, httpStatus, geminiStatus, retryDelay) {
+    super(message);
+    this.httpStatus = httpStatus;
+    this.geminiStatus = geminiStatus;
+    this.retryDelay = retryDelay;
+    this.name = "GeminiApiError";
+  }
+};
+function classifyGeminiApiError(err, modelName) {
+  if (err instanceof GeminiApiError) return err;
+  const rawMsg = err instanceof Error ? err.message : typeof err === "string" ? err : JSON.stringify(err ?? "");
+  let parsedCode;
+  let parsedStatus;
+  let parsedMessage = rawMsg;
+  let retryDelay;
+  const jsonStart = rawMsg.indexOf("{");
+  if (jsonStart >= 0) {
+    try {
+      const obj = JSON.parse(rawMsg.slice(jsonStart));
+      if (obj?.error) {
+        parsedCode = obj.error.code;
+        parsedStatus = obj.error.status;
+        if (obj.error.message) parsedMessage = obj.error.message;
+        const retryDetail = obj.error.details?.find((d) => typeof d.retryDelay === "string");
+        if (retryDetail?.retryDelay) retryDelay = retryDetail.retryDelay;
+      }
+    } catch {
+    }
+  }
+  if (!retryDelay) {
+    const retryMatch = parsedMessage.match(/Please retry in\s+([0-9hms.]+)/i);
+    if (retryMatch) retryDelay = retryMatch[1];
+  }
+  const upper = `${parsedStatus ?? ""} ${parsedMessage}`.toUpperCase();
+  if (parsedCode === 429 || upper.includes("RESOURCE_EXHAUSTED") || upper.includes("QUOTA EXCEEDED")) {
+    const retryNote = retryDelay ? ` Retry after ${retryDelay}.` : "";
+    return new GeminiApiError(
+      `Gemini API quota exceeded (429 RESOURCE_EXHAUSTED) for ${modelName}.${retryNote} Upgrade to a paid tier or select a billing-enabled API key in Settings > Secrets, or switch AI Provider to ATIE Deterministic Quant.`,
+      429,
+      "RESOURCE_EXHAUSTED",
+      retryDelay
+    );
+  }
+  if (parsedCode === 403 || upper.includes("PERMISSION_DENIED")) {
+    return new GeminiApiError(
+      `Gemini API permission denied (403) for ${modelName}. Check your GEMINI_API_KEY in Settings > Secrets.`,
+      403,
+      "PERMISSION_DENIED"
+    );
+  }
+  if (parsedCode === 400 || upper.includes("API_KEY_INVALID")) {
+    return new GeminiApiError(
+      `Gemini API request/key error (400) for ${modelName}: ${parsedMessage}`,
+      400,
+      parsedStatus ?? "INVALID_ARGUMENT"
+    );
+  }
+  if (parsedCode === 404 || upper.includes("NOT_FOUND")) {
+    return new GeminiApiError(
+      `Gemini model ${modelName} was not found (404). Verify the active model configuration.`,
+      404,
+      "NOT_FOUND"
+    );
+  }
+  return new GeminiApiError(
+    parsedMessage || `Gemini API request failed for ${modelName}`,
+    502,
+    parsedStatus ?? "UPSTREAM_ERROR"
+  );
+}
+async function withGeminiRetry(modelName, operation) {
+  const maxAttempts = 2;
+  let lastError;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      return await operation();
+    } catch (err) {
+      const classified = classifyGeminiApiError(err, modelName);
+      lastError = classified;
+      const isTransient = classified.httpStatus >= 500 && attempt < maxAttempts;
+      if (!isTransient) {
+        throw classified;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 600 * attempt));
+    }
+  }
+  throw classifyGeminiApiError(lastError, modelName);
+}
 var GeminiAIProvider = class {
   constructor() {
     this.providerId = "GEMINI_SDK";
-    this.label = "Google Gemini (Quant Decision-Support)";
+    this.label = "Google Gemini 4 (Quant Decision-Support)";
     this.modelName = "gemini-4-hydrogen";
   }
   isConfigured() {
@@ -62,27 +151,31 @@ var GeminiAIProvider = class {
         detail: c.detail
       }))
     };
-    const response = await ai.models.generateContent({
-      model: this.modelName,
-      contents: `You are an institutional quantitative risk & portfolio advisor reviewing live Capital.com telemetry. Analyze this deterministic ATIE snapshot concisely, highlight uncertainty honestly, never invent prices, and never override a NO_TRADE_WAIT or risk veto:
+    const response = await withGeminiRetry(
+      this.modelName,
+      () => ai.models.generateContent({
+        model: this.modelName,
+        contents: `You are an institutional quantitative risk & portfolio advisor reviewing live Capital.com telemetry. Analyze this deterministic ATIE snapshot concisely, highlight uncertainty honestly, never invent prices, and never override a NO_TRADE_WAIT or risk veto:
 ${JSON.stringify(promptPayload)}`,
-      config: {
-        responseMimeType: "application/json",
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            executiveSummary: { type: Type.STRING },
-            regimeInterpretation: { type: Type.STRING },
-            keyRisks: { type: Type.ARRAY, items: { type: Type.STRING } },
-            suggestedAction: {
-              type: Type.STRING,
-              enum: ["PROCEED_WITH_RISK_PREFLIGHT", "WAIT_AND_OBSERVE", "STAND_DOWN"]
-            }
-          },
-          required: ["executiveSummary", "regimeInterpretation", "keyRisks", "suggestedAction"]
+        config: {
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          responseMimeType: "application/json",
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              executiveSummary: { type: Type.STRING },
+              regimeInterpretation: { type: Type.STRING },
+              keyRisks: { type: Type.ARRAY, items: { type: Type.STRING } },
+              suggestedAction: {
+                type: Type.STRING,
+                enum: ["PROCEED_WITH_RISK_PREFLIGHT", "WAIT_AND_OBSERVE", "STAND_DOWN"]
+              }
+            },
+            required: ["executiveSummary", "regimeInterpretation", "keyRisks", "suggestedAction"]
+          }
         }
-      }
-    });
+      })
+    );
     const rawJson = JSON.parse(response.text || "{}");
     const parsed = geminiBriefResponseSchema.parse(rawJson);
     return {
@@ -388,6 +481,78 @@ function computeMaxCompliantOrderSize(input) {
     maxByMargin,
     maxByAllocation,
     bindingConstraint
+  };
+}
+function computeSmallAccountSizingDiagnostics(params) {
+  const {
+    equity,
+    executablePrice,
+    contractSize,
+    quoteToAccountRate,
+    stopDistance,
+    spreadPerUnit = 0,
+    includeSpreadInRisk = false,
+    effectiveMaxRiskPerTradePct,
+    effectiveMarginFactor,
+    maxPortfolioExposurePct,
+    marginReserveMinPct,
+    assetClassBudgetPct,
+    minDealSize,
+    sizeIncrement,
+    sizingResult
+  } = params;
+  const safeMinDeal = Math.max(1e-6, minDealSize || 0.01);
+  const unitNotional = executablePrice > 0 && contractSize > 0 && quoteToAccountRate > 0 ? executablePrice * contractSize * quoteToAccountRate : 0;
+  const safeMarginFactor = Math.max(1e-4, effectiveMarginFactor);
+  const unitMargin = unitNotional * safeMarginFactor;
+  const unitSpreadAllowance = includeSpreadInRisk ? Math.max(0, spreadPerUnit) * contractSize * quoteToAccountRate : 0;
+  const riskPerUnit = stopDistance > 0 ? stopDistance * contractSize * quoteToAccountRate + unitSpreadAllowance : unitMargin;
+  const minDealNotional = Number((safeMinDeal * unitNotional).toFixed(4));
+  const minDealMargin = Number((safeMinDeal * unitMargin).toFixed(4));
+  const minDealRiskCash = Number((safeMinDeal * riskPerUnit).toFixed(4));
+  const reqEqRisk = effectiveMaxRiskPerTradePct > 0 ? minDealRiskCash / (effectiveMaxRiskPerTradePct / 100) : Infinity;
+  const reqEqExp = maxPortfolioExposurePct > 0 ? minDealNotional / (maxPortfolioExposurePct / 100) : Infinity;
+  const deployableMarginPct = Math.max(0.01, 100 - Math.min(99.99, Math.max(0, marginReserveMinPct)));
+  const reqEqMargin = minDealMargin / (deployableMarginPct / 100);
+  const reqEqAlloc = assetClassBudgetPct > 0 ? minDealMargin / (assetClassBudgetPct / 100) : Infinity;
+  const candidates = [reqEqRisk, reqEqExp, reqEqMargin, reqEqAlloc].filter(
+    (v) => Number.isFinite(v)
+  );
+  const minimumEquityForMinDealPolicy = candidates.length > 0 ? Number(Math.max(...candidates).toFixed(2)) : 0;
+  const smallAccountFeasible = sizingResult.recommendedSize >= safeMinDeal - 1e-9 && equity > 0;
+  const roundCap = (val) => Number.isFinite(val) ? Number(Math.max(0, val).toFixed(6)) : 999999;
+  let diagnosticMessage;
+  if (smallAccountFeasible) {
+    diagnosticMessage = `Broker min deal (${safeMinDeal}) fits policy caps on $${equity.toFixed(
+      2
+    )} equity (min margin $${minDealMargin.toFixed(2)}, min stop risk $${minDealRiskCash.toFixed(
+      2
+    )}; max compliant size ${sizingResult.recommendedSize}, bound by ${sizingResult.bindingConstraint}).`;
+  } else {
+    diagnosticMessage = `Broker min deal (${safeMinDeal}) requires $${minDealMargin.toFixed(
+      2
+    )} margin, $${minDealNotional.toFixed(2)} notional, and $${minDealRiskCash.toFixed(
+      2
+    )} stop risk \u2014 current $${equity.toFixed(
+      2
+    )} equity needs ~$${minimumEquityForMinDealPolicy.toFixed(
+      2
+    )} under active policy (${sizingResult.bindingConstraint} ceiling; max compliant size ${sizingResult.recommendedSize} < min ${safeMinDeal}). Risk limits are never rounded upward.`;
+  }
+  return {
+    maxByRisk: roundCap(sizingResult.maxByRisk),
+    maxByExposure: roundCap(sizingResult.maxByExposure),
+    maxByMargin: roundCap(sizingResult.maxByMargin),
+    maxByAllocation: roundCap(sizingResult.maxByAllocation),
+    bindingConstraint: sizingResult.bindingConstraint,
+    minDealSize: safeMinDeal,
+    sizeIncrement: Math.max(1e-6, sizeIncrement || safeMinDeal),
+    minDealMargin,
+    minDealNotional,
+    minDealRiskCash,
+    minimumEquityForMinDealPolicy,
+    smallAccountFeasible,
+    diagnosticMessage
   };
 }
 
@@ -710,17 +875,17 @@ function evaluateSignalAtBarIndex(strategy, candles, idx, emaFast, emaSlow, atr,
     }
     case "MEAN_REVERSION": {
       if (mean === null || sd === null || sd <= 0) return null;
-      const z3 = (bar.closeBid - mean) / sd;
-      if (z3 < -zThreshold) {
+      const z4 = (bar.closeBid - mean) / sd;
+      if (z4 < -zThreshold) {
         return {
           direction: "BUY",
-          rationale: `Rolling Z-score (${z3.toFixed(2)}) extended below -${zThreshold} mean reversion band`
+          rationale: `Rolling Z-score (${z4.toFixed(2)}) extended below -${zThreshold} mean reversion band`
         };
       }
-      if (z3 > zThreshold) {
+      if (z4 > zThreshold) {
         return {
           direction: "SELL",
-          rationale: `Rolling Z-score (${z3.toFixed(2)}) extended above +${zThreshold} mean reversion band`
+          rationale: `Rolling Z-score (${z4.toFixed(2)}) extended above +${zThreshold} mean reversion band`
         };
       }
       return null;
@@ -829,18 +994,18 @@ function evaluateSignalAtBarIndex(strategy, candles, idx, emaFast, emaSlow, atr,
     }
     case "REVERSAL_HUNTER": {
       if (mean === null || sd === null || sd <= 0 || curRsi === null) return null;
-      const z3 = (bar.closeBid - mean) / sd;
+      const z4 = (bar.closeBid - mean) / sd;
       const prevBar = candles[idx - 1];
-      if (z3 < -zThreshold && curRsi < 32 && bar.closeBid > bar.openBid && bar.lowBid <= prevBar.lowBid) {
+      if (z4 < -zThreshold && curRsi < 32 && bar.closeBid > bar.openBid && bar.lowBid <= prevBar.lowBid) {
         return {
           direction: "BUY",
-          rationale: `Exhaustion reversal: Z=${z3.toFixed(2)}, RSI=${curRsi.toFixed(1)} with bullish rejection close`
+          rationale: `Exhaustion reversal: Z=${z4.toFixed(2)}, RSI=${curRsi.toFixed(1)} with bullish rejection close`
         };
       }
-      if (z3 > zThreshold && curRsi > 68 && bar.closeBid < bar.openBid && bar.highBid >= prevBar.highBid) {
+      if (z4 > zThreshold && curRsi > 68 && bar.closeBid < bar.openBid && bar.highBid >= prevBar.highBid) {
         return {
           direction: "SELL",
-          rationale: `Exhaustion reversal: Z=+${z3.toFixed(2)}, RSI=${curRsi.toFixed(1)} with bearish rejection close`
+          rationale: `Exhaustion reversal: Z=+${z4.toFixed(2)}, RSI=${curRsi.toFixed(1)} with bearish rejection close`
         };
       }
       return null;
@@ -1001,17 +1166,18 @@ function buildStrategyCertification(strategy, epic, resolution, result) {
 }
 function computeProbabilityCalibration(trades, inSampleBaselineWinProb) {
   const oosTrades = trades.filter((t) => t.split === "OUT_OF_SAMPLE");
-  const sample = oosTrades.length >= 4 ? oosTrades : trades;
-  if (sample.length === 0) {
+  if (oosTrades.length < 4) {
+    const oosWins = oosTrades.filter((t) => t.netPnl > 0).length;
     return {
       brierScore: 1,
       expectedCalibrationError: 1,
-      sampleSize: 0,
-      outOfSampleWinRatePct: 0,
+      sampleSize: oosTrades.length,
+      outOfSampleWinRatePct: oosTrades.length > 0 ? Number((oosWins / oosTrades.length * 100).toFixed(1)) : 0,
       buckets: [],
       calibrationQuality: "INSUFFICIENT_SAMPLE"
     };
   }
+  const sample = oosTrades;
   const isTrades = trades.filter((t) => t.split === "IN_SAMPLE");
   const baselineProb = inSampleBaselineWinProb ?? (isTrades.length > 0 ? Math.min(0.85, Math.max(0.2, isTrades.filter((t) => t.netPnl > 0).length / isTrades.length)) : 0.52);
   const scored = sample.map((t) => {
@@ -1783,7 +1949,7 @@ function extractCandlestickMicrostructure(candles, quote, atr14, barIdx) {
   }
   const rawMomentum = signedBodyAtr * 34 + (closePosInRange - 0.5) * 42 + ret1Atr * 16 + ret5Atr * 7 + (bullAbsorption ? 18 : bearAbsorption ? -18 : 0);
   const momentumScore = Math.max(-100, Math.min(100, Math.round(rawMomentum)));
-  const summary = `${battleVerdict} (body ${(bodyRatio * 100).toFixed(0)}%, lowerWick ${(lowerWickRatio * 100).toFixed(0)}%, upperWick ${(upperWickRatio * 100).toFixed(0)}%, closePos ${(closePosInRange * 100).toFixed(0)}%${liquiditySweep !== "NONE" ? `, ${liquiditySweep}` : ""})`;
+  const summary = `Level-1/OHLC proxy: ${battleVerdict} (body ${(bodyRatio * 100).toFixed(0)}%, lowerWick ${(lowerWickRatio * 100).toFixed(0)}%, upperWick ${(upperWickRatio * 100).toFixed(0)}%, closePos ${(closePosInRange * 100).toFixed(0)}%${liquiditySweep !== "NONE" ? `, ${liquiditySweep}` : ""})`;
   return {
     timestamp: bar.timestamp,
     bodyRatio,
@@ -1809,6 +1975,31 @@ function roundToInstrumentTick(value, tickSize) {
   const tickStr = tickSize.toString();
   const decimals = tickStr.includes(".") ? Math.min(6, tickStr.split(".")[1].length) : 0;
   return Number((Math.round(value / tickSize) * tickSize).toFixed(decimals));
+}
+function updatePositionExcursionTelemetry(pos, markPrice, fallbackRiskPct = 6e-3) {
+  if (!Number.isFinite(markPrice) || markPrice <= 0 || !Number.isFinite(pos.entryPrice) || pos.entryPrice <= 0) {
+    return;
+  }
+  if (pos.initialSize === void 0) {
+    pos.initialSize = pos.size;
+  }
+  const prevFav = pos.maxFavorablePrice ?? pos.entryPrice;
+  const prevAdv = pos.maxAdversePrice ?? pos.entryPrice;
+  if (pos.direction === "BUY") {
+    pos.maxFavorablePrice = Math.max(prevFav, markPrice, pos.entryPrice);
+    pos.maxAdversePrice = Math.min(prevAdv, markPrice, pos.entryPrice);
+  } else {
+    pos.maxFavorablePrice = Math.min(prevFav, markPrice, pos.entryPrice);
+    pos.maxAdversePrice = Math.max(prevAdv, markPrice, pos.entryPrice);
+  }
+  const slOnRiskSide = pos.stopLoss !== null && Number.isFinite(pos.stopLoss) && (pos.direction === "BUY" ? pos.stopLoss < pos.entryPrice : pos.stopLoss > pos.entryPrice);
+  const baseRiskDist = slOnRiskSide ? Math.max(pos.entryPrice * 2e-3, Math.abs(pos.entryPrice - pos.stopLoss)) : Math.max(pos.entryPrice * fallbackRiskPct, 1e-8);
+  const favDist = pos.direction === "BUY" ? Math.max(0, pos.maxFavorablePrice - pos.entryPrice) : Math.max(0, pos.entryPrice - pos.maxFavorablePrice);
+  const advDist = pos.direction === "BUY" ? Math.max(0, pos.entryPrice - pos.maxAdversePrice) : Math.max(0, pos.maxAdversePrice - pos.entryPrice);
+  const computedMfeR = Number((favDist / baseRiskDist).toFixed(2));
+  const computedMaeR = Number((advDist / baseRiskDist).toFixed(2));
+  pos.mfeR = Math.max(pos.mfeR ?? 0, computedMfeR);
+  pos.maeR = Math.max(pos.maeR ?? 0, computedMaeR);
 }
 function computeRatchetedTrailingStop(params) {
   const {
@@ -1844,6 +2035,37 @@ function computeRatchetedTrailingStop(params) {
   }
   return { suggestedStop: currentStopLoss, tightened: false };
 }
+function computeProfitProtectStop(params) {
+  const {
+    direction,
+    entryPrice,
+    markPrice,
+    spread,
+    unrealizedR,
+    riskUnit,
+    currentStopLoss,
+    tickSize,
+    minStopDistancePct = 0.05
+  } = params;
+  if (!Number.isFinite(markPrice) || markPrice <= 0 || !Number.isFinite(entryPrice) || entryPrice <= 0) {
+    return { suggestedStop: currentStopLoss, tightened: false };
+  }
+  const minBrokerDist = markPrice * (minStopDistancePct / 100);
+  const lockFractionR = unrealizedR >= 1.1 ? 0.35 : unrealizedR >= 0.85 ? 0.18 : 0.04;
+  const lockOffset = Math.max(spread * 0.3, markPrice * 12e-5, riskUnit * lockFractionR);
+  const rawProtect = direction === "BUY" ? entryPrice + lockOffset : entryPrice - lockOffset;
+  const candidate = roundToInstrumentTick(rawProtect, tickSize);
+  const validBrokerDist = direction === "BUY" ? markPrice - candidate >= minBrokerDist : candidate - markPrice >= minBrokerDist;
+  const protectsEntry = direction === "BUY" ? candidate > entryPrice : candidate < entryPrice;
+  if (!validBrokerDist || !protectsEntry || candidate <= 0) {
+    return { suggestedStop: currentStopLoss, tightened: false };
+  }
+  const strictlyTighter = currentStopLoss === null || !Number.isFinite(currentStopLoss) || (direction === "BUY" ? candidate > currentStopLoss + (tickSize ?? 1e-6) * 0.5 : candidate < currentStopLoss - (tickSize ?? 1e-6) * 0.5);
+  if (!strictlyTighter) {
+    return { suggestedStop: currentStopLoss, tightened: false };
+  }
+  return { suggestedStop: candidate, tightened: true };
+}
 function quantizePartialCloseSize(params) {
   const { openSize, closeFraction, minDealSize, sizeIncrement } = params;
   const step = Math.max(1e-6, sizeIncrement || minDealSize || 0.01);
@@ -1870,9 +2092,12 @@ function evaluateActivePositionDecision(params) {
     instrument,
     quote,
     candles,
+    higherTfCandles,
     bestAlternative,
     partialAlreadyTaken = false,
-    holdingBars
+    holdingBars,
+    marginLevelPct,
+    marginWarningThresholdPct = 120
   } = params;
   const nowIso = (/* @__PURE__ */ new Date()).toISOString();
   const sorted = [...candles].sort(
@@ -1897,33 +2122,68 @@ function evaluateActivePositionDecision(params) {
   const lastClose = sorted[completedIdx]?.closeBid ?? position.currentBid ?? position.entryPrice;
   const atr14 = atrSeries[completedIdx] ?? Math.max(lastClose * 5e-3, instrument.spec.tickSize || 1e-4);
   const micro = extractCandlestickMicrostructure(sorted, quote, atr14, completedIdx);
+  const prevMicro = completedIdx >= 2 ? extractCandlestickMicrostructure(sorted, quote, atr14, completedIdx - 1) : null;
   const spec = getAssetClassActiveSpec(instrument.assetClass);
+  let rangeHigh = -Infinity;
+  let rangeLow = Infinity;
+  const srStart = Math.max(0, completedIdx - 20);
+  for (let k = srStart; k < completedIdx; k++) {
+    rangeHigh = Math.max(rangeHigh, sorted[k].highBid);
+    rangeLow = Math.min(rangeLow, sorted[k].lowBid);
+  }
+  const nearResistance = Number.isFinite(rangeHigh) && lastClose >= rangeHigh - atr14 * 0.2;
+  const nearSupport = Number.isFinite(rangeLow) && lastClose <= rangeLow + atr14 * 0.2;
+  const momentumAcceleration = prevMicro ? micro.momentumScore - prevMicro.momentumScore : 0;
+  let higherTfTrend = "UNAVAILABLE";
+  if (higherTfCandles && higherTfCandles.length >= 25) {
+    const hSorted = [...higherTfCandles].sort(
+      (a, b) => Date.parse(a.timestamp) - Date.parse(b.timestamp)
+    );
+    const hCloses = hSorted.map((c) => c.closeBid);
+    const hFast = computeEMA(hCloses, 12);
+    const hSlow = computeEMA(hCloses, 36);
+    const hAtr = computeATR(hSorted, 14);
+    const hIdx = hSorted.length - 2;
+    const hf = hFast[hIdx];
+    const hs = hSlow[hIdx];
+    const ha = hAtr[hIdx] ?? 1;
+    if (hf !== null && hs !== null && ha > 0) {
+      const diff = (hf - hs) / ha;
+      higherTfTrend = diff > 0.3 ? "UP" : diff < -0.3 ? "DOWN" : "FLAT";
+    }
+  }
   const markPrice = position.direction === "BUY" ? quote?.bid ?? position.currentBid ?? lastClose : quote?.ask ?? position.currentAsk ?? lastClose;
+  updatePositionExcursionTelemetry(position, markPrice);
   const slOnRiskSide = position.stopLoss !== null && Number.isFinite(position.stopLoss) && (position.direction === "BUY" ? position.stopLoss < position.entryPrice : position.stopLoss > position.entryPrice);
   const riskUnit = slOnRiskSide ? Math.max(atr14 * 0.6, Math.abs(position.entryPrice - position.stopLoss)) : atr14 * spec.atrTrailMultiplier;
   const directionalPnlDist = position.direction === "BUY" ? markPrice - position.entryPrice : position.entryPrice - markPrice;
   const unrealizedR = Number((directionalPnlDist / Math.max(riskUnit, 1e-8)).toFixed(2));
+  const mfeR = Number((position.mfeR ?? Math.max(0, unrealizedR)).toFixed(2));
+  const maeR = Number((position.maeR ?? Math.max(0, -unrealizedR)).toFixed(2));
+  const profitGivebackR = Number(Math.max(0, mfeR - unrealizedR).toFixed(2));
   const targetDist = position.takeProfit !== null && Number.isFinite(position.takeProfit) ? Math.abs(position.takeProfit - position.entryPrice) : riskUnit * 2.1;
   const targetR = Math.max(0.8, targetDist / Math.max(riskUnit, 1e-8));
-  const estimatedBarsHeld = typeof holdingBars === "number" ? holdingBars : Math.max(
-    1,
-    Math.round(
-      Math.max(0, Date.now() - Date.parse(position.openedAt)) / (15 * 6e4)
-    )
-  );
+  const openedMs = Date.parse(position.openedAt);
+  const timeInPositionMinutes = Number.isFinite(openedMs) ? Math.max(1, Math.round(Math.max(0, Date.now() - openedMs) / 6e4)) : 15;
+  const estimatedBarsHeld = typeof holdingBars === "number" ? holdingBars : Math.max(1, Math.round(timeInPositionMinutes / 15));
   const dirSign = position.direction === "BUY" ? 1 : -1;
   const candleBiasAligned = micro.momentumScore / 100 * dirSign;
+  const accelAligned = momentumAcceleration / 100 * dirSign;
+  const htfOpposing = position.direction === "BUY" && higherTfTrend === "DOWN" || position.direction === "SELL" && higherTfTrend === "UP";
+  const htfAligned = position.direction === "BUY" && higherTfTrend === "UP" || position.direction === "SELL" && higherTfTrend === "DOWN";
   const regimeAligned = position.direction === "BUY" && (reg.regime === "TRENDING_UP" || reg.regime === "BREAKOUT" && (emaFast[completedIdx] ?? 0) >= (emaSlow[completedIdx] ?? 0)) || position.direction === "SELL" && (reg.regime === "TRENDING_DOWN" || reg.regime === "BREAKOUT" && (emaFast[completedIdx] ?? 0) <= (emaSlow[completedIdx] ?? 0));
   const regimeOpposing = position.direction === "BUY" && reg.regime === "TRENDING_DOWN" || position.direction === "SELL" && reg.regime === "TRENDING_UP";
-  const opposingAbsorption = position.direction === "BUY" && (micro.battleVerdict === "SELLER_ABSORPTION" || micro.liquiditySweep === "BEAR_SWEEP_REJECT") || position.direction === "SELL" && (micro.battleVerdict === "BUYER_ABSORPTION" || micro.liquiditySweep === "BULL_SWEEP_REJECT");
+  const opposingAbsorption = position.direction === "BUY" && (micro.battleVerdict === "SELLER_ABSORPTION" || micro.liquiditySweep === "BEAR_SWEEP_REJECT" || nearResistance && candleBiasAligned < -0.15) || position.direction === "SELL" && (micro.battleVerdict === "BUYER_ABSORPTION" || micro.liquiditySweep === "BULL_SWEEP_REJECT" || nearSupport && candleBiasAligned < -0.15);
   const alignedAbsorption = position.direction === "BUY" && (micro.battleVerdict === "BUYER_ABSORPTION" || micro.liquiditySweep === "BULL_SWEEP_REJECT") || position.direction === "SELL" && (micro.battleVerdict === "SELLER_ABSORPTION" || micro.liquiditySweep === "BEAR_SWEEP_REJECT");
   const progressRatio = Math.min(1, Math.max(-0.8, unrealizedR / Math.max(targetR, 1)));
-  let probTargetHit = 0.44 + progressRatio * 0.16 + candleBiasAligned * 0.14 + (regimeAligned ? 0.08 : regimeOpposing ? -0.16 : 0) + (alignedAbsorption ? 0.06 : opposingAbsorption ? -0.14 : 0);
+  let probTargetHit = 0.44 + progressRatio * 0.16 + candleBiasAligned * 0.14 + Math.max(-0.06, Math.min(0.06, accelAligned * 0.08)) + (regimeAligned ? 0.08 : regimeOpposing ? -0.16 : 0) + (htfAligned ? 0.05 : htfOpposing ? -0.1 : 0) + (alignedAbsorption ? 0.06 : opposingAbsorption ? -0.14 : 0);
   probTargetHit = Number(Math.min(0.9, Math.max(0.08, probTargetHit)).toFixed(3));
-  let probStopHit = 0.34 - progressRatio * 0.12 - candleBiasAligned * 0.12 + (regimeOpposing ? 0.18 : regimeAligned ? -0.06 : 0) + (opposingAbsorption ? 0.14 : 0);
+  let probStopHit = 0.34 - progressRatio * 0.12 - candleBiasAligned * 0.12 - Math.max(-0.05, Math.min(0.05, accelAligned * 0.06)) + (regimeOpposing ? 0.18 : regimeAligned ? -0.06 : 0) + (htfOpposing ? 0.08 : 0) + (opposingAbsorption ? 0.14 : 0);
   probStopHit = Number(
     Math.min(0.95 - probTargetHit, Math.max(0.05, probStopHit)).toFixed(3)
   );
+  const spread = quote?.spread ?? Math.max(0, position.currentAsk - position.currentBid);
+  const spreadToAtrPct = atr14 > 0 ? Number((spread / atr14 * 100).toFixed(1)) : 0;
   const trailCalc = computeRatchetedTrailingStop({
     direction: position.direction,
     markPrice,
@@ -1933,19 +2193,38 @@ function evaluateActivePositionDecision(params) {
     tickSize: instrument.spec.tickSize,
     minStopDistancePct: instrument.spec.minStopDistancePct
   });
-  const managedStopForEv = unrealizedR >= spec.minProfitForTrailingR && trailCalc.tightened && trailCalc.suggestedStop !== null ? trailCalc.suggestedStop : position.stopLoss;
-  const remainingUpsideR = Math.max(0.15, targetR - Math.max(0, unrealizedR));
-  const downsideRiskR = managedStopForEv !== null ? Math.max(
-    0.1,
-    Math.abs(markPrice - managedStopForEv) / Math.max(riskUnit, 1e-8)
-  ) : 1;
-  const spreadDragR = riskUnit > 0 ? (quote?.spread ?? Math.max(0, position.currentAsk - position.currentBid)) / riskUnit * 0.5 : 0.05;
-  const holdingDragR = Math.min(0.12, estimatedBarsHeld * 4e-3);
-  const expectedValueHoldR = Number(
-    (probTargetHit * remainingUpsideR - probStopHit * downsideRiskR - spreadDragR - holdingDragR).toFixed(3)
+  const protectCalc = computeProfitProtectStop({
+    direction: position.direction,
+    entryPrice: position.entryPrice,
+    markPrice,
+    spread,
+    unrealizedR,
+    riskUnit,
+    currentStopLoss: position.stopLoss,
+    tickSize: instrument.spec.tickSize,
+    minStopDistancePct: instrument.spec.minStopDistancePct
+  });
+  const managedStopForEv = unrealizedR >= spec.minProfitForTrailingR && trailCalc.tightened && trailCalc.suggestedStop !== null ? trailCalc.suggestedStop : (unrealizedR >= 0.65 || mfeR >= 0.9 && unrealizedR >= 0.35) && protectCalc.tightened && protectCalc.suggestedStop !== null ? protectCalc.suggestedStop : position.stopLoss;
+  const remainingTargetR = Number(Math.max(0.15, targetR - Math.max(0, unrealizedR)).toFixed(3));
+  const downsideRiskR = Number(
+    (managedStopForEv !== null ? Math.max(0.08, Math.abs(markPrice - managedStopForEv) / Math.max(riskUnit, 1e-8)) : 1).toFixed(3)
   );
-  const bestAlternativeEpic = bestAlternative && bestAlternative.epic !== position.brokerEpic ? bestAlternative.epic : null;
-  const bestAlternativeEvR = bestAlternativeEpic ? Number(bestAlternative.expectedValueR.toFixed(3)) : 0;
+  const spreadDragR = riskUnit > 0 ? spread / riskUnit * 0.55 : 0.05;
+  const overnightFeePct = Math.abs(
+    position.direction === "BUY" ? instrument.spec.overnightFeeLongPct ?? 0 : instrument.spec.overnightFeeShortPct ?? 0
+  );
+  const holdDays = timeInPositionMinutes / 1440;
+  const financingDragR = riskUnit > 0 && markPrice > 0 ? Math.min(0.15, overnightFeePct / 100 * markPrice * Math.max(0.25, holdDays) / riskUnit) : 0;
+  const slippageAndHoldDragR = Math.min(0.12, estimatedBarsHeld * 4e-3) + financingDragR;
+  const remainingCostR = Number((spreadDragR + slippageAndHoldDragR).toFixed(3));
+  const expectedValueHoldR = Number(
+    (probTargetHit * remainingTargetR - probStopHit * downsideRiskR - remainingCostR).toFixed(3)
+  );
+  const exitSwitchPenaltyR = Number((spreadDragR + 0.06).toFixed(3));
+  const altFeasible = bestAlternative && bestAlternative.epic !== position.brokerEpic && bestAlternative.feasibleAfterCosts !== false;
+  const bestAlternativeEpic = altFeasible ? bestAlternative.epic : null;
+  const rawAltEv = bestAlternativeEpic ? bestAlternative.netExpectedValueAfterSwitchR ?? bestAlternative.expectedValueR - exitSwitchPenaltyR - (bestAlternative.correlationPenaltyR ?? 0) : 0;
+  const bestAlternativeEvR = bestAlternativeEpic ? Number(Math.max(0, rawAltEv).toFixed(3)) : 0;
   const opportunityCostR = Number(
     Math.max(0, bestAlternativeEvR - Math.max(0, expectedValueHoldR)).toFixed(3)
   );
@@ -1959,32 +2238,54 @@ function evaluateActivePositionDecision(params) {
   let suggestedStopLevel = position.stopLoss;
   let suggestedCloseFraction = 0;
   let suggestedCloseSize = null;
-  let rationale = `Structure aligned (${micro.battleVerdict}); holding with EV ${expectedValueHoldR >= 0 ? "+" : ""}${expectedValueHoldR}R.`;
-  const structuralInvalidation = regimeOpposing && (opposingAbsorption || candleBiasAligned <= -0.35) && expectedValueHoldR < -0.08 && unrealizedR < 0.25;
-  const takeProfitSignal = unrealizedR >= 0.7 && (opportunityCostR >= spec.oppCostSwitchThresholdR || opposingAbsorption && expectedValueHoldR <= 0.08 || expectedValueHoldR <= -0.05);
+  let rationale = `Structure aligned (${micro.battleVerdict}); holding at ${unrealizedR >= 0 ? "+" : ""}${unrealizedR}R (MFE +${mfeR}R, heuristic EV ${expectedValueHoldR >= 0 ? "+" : ""}${expectedValueHoldR}R).`;
+  const criticalMarginBreach = typeof marginLevelPct === "number" && Number.isFinite(marginLevelPct) && marginLevelPct < Math.max(85, marginWarningThresholdPct * 0.8);
+  const extremeSpreadShock = spreadToAtrPct >= Math.max(55, spec.maxSpreadToAtr * 180);
+  const emergencyTrigger = criticalMarginBreach || extremeSpreadShock && unrealizedR < 0.25;
+  const structuralInvalidation = regimeOpposing && (opposingAbsorption || candleBiasAligned <= -0.35 || htfOpposing) && expectedValueHoldR < -0.06 && unrealizedR < 0.3;
+  const opportunityRotationSignal = bestAlternativeEpic !== null && (unrealizedR >= 0.55 || mfeR >= 0.95 && profitGivebackR >= 0.35 && unrealizedR > 0.1) && opportunityCostR >= spec.oppCostSwitchThresholdR && bestAlternativeEvR > expectedValueHoldR + spec.oppCostSwitchThresholdR * 0.9;
+  const earlyExitSignal = unrealizedR >= 0.65 && (opposingAbsorption && expectedValueHoldR <= 0.06 || expectedValueHoldR <= -0.02 || htfOpposing && candleBiasAligned <= -0.25 && expectedValueHoldR <= 0.08) || mfeR >= 1.25 && profitGivebackR >= 0.75 && unrealizedR >= 0.2 && candleBiasAligned <= -0.2;
   const partialCloseSignal = !partialAlreadyTaken && !partialQuant.convertedToFullClose && unrealizedR >= 1.15 && (opposingAbsorption || candleBiasAligned < 0.15 || unrealizedR >= targetR * 0.65);
-  if (structuralInvalidation) {
-    action = "EXIT_FLAT";
+  const trailStopSignal = unrealizedR >= spec.minProfitForTrailingR && trailCalc.tightened && trailCalc.suggestedStop !== null;
+  const protectProfitSignal = (unrealizedR >= 0.65 || mfeR >= 0.9 && unrealizedR >= 0.35) && protectCalc.tightened && protectCalc.suggestedStop !== null;
+  if (emergencyTrigger) {
+    action = "EMERGENCY_EXIT";
     suggestedCloseFraction = 1;
     suggestedCloseSize = position.size;
-    rationale = `Structural invalidation: regime flipped (${reg.regime}) with opposing ${micro.battleVerdict} candle and negative hold EV (${expectedValueHoldR}R).`;
-  } else if (takeProfitSignal) {
-    action = "TAKE_PROFIT_NOW";
+    rationale = criticalMarginBreach ? `Emergency exit: account margin level ${marginLevelPct?.toFixed(1)}% breached critical floor.` : `Emergency exit: spread-to-ATR spiked to ${spreadToAtrPct}% under adverse exposure.`;
+  } else if (structuralInvalidation) {
+    action = "STRUCTURAL_EXIT";
     suggestedCloseFraction = 1;
     suggestedCloseSize = position.size;
-    rationale = opportunityCostR >= spec.oppCostSwitchThresholdR && bestAlternativeEpic ? `Rotating capital at +${unrealizedR}R: ${bestAlternativeEpic} offers +${bestAlternativeEvR}R vs current hold EV ${expectedValueHoldR}R (opp. cost ${opportunityCostR}R).` : `Locking +${unrealizedR}R profit immediately on ${micro.battleVerdict} momentum stall (hold EV ${expectedValueHoldR}R).`;
+    rationale = `Structural exit: regime flipped (${reg.regime}${htfOpposing ? `, HTF ${higherTfTrend}` : ""}) with ${micro.battleVerdict} and negative heuristic EV (${expectedValueHoldR}R).`;
+  } else if (opportunityRotationSignal) {
+    action = "OPPORTUNITY_ROTATION";
+    suggestedCloseFraction = 1;
+    suggestedCloseSize = position.size;
+    rationale = `Opportunity rotation at +${unrealizedR}R: ${bestAlternativeEpic} offers +${bestAlternativeEvR}R net of switching costs vs current hold EV ${expectedValueHoldR}R (opp. cost ${opportunityCostR}R).`;
+  } else if (earlyExitSignal) {
+    action = "EARLY_EXIT";
+    suggestedCloseFraction = 1;
+    suggestedCloseSize = position.size;
+    rationale = `Early exit at +${unrealizedR}R (MFE +${mfeR}R): locking gain as momentum decelerated (${micro.battleVerdict}, heuristic hold EV ${expectedValueHoldR}R).`;
   } else if (partialCloseSignal) {
     action = "PARTIAL_CLOSE";
     suggestedCloseFraction = partialQuant.effectiveFraction;
     suggestedCloseSize = partialQuant.closeSize;
     if (trailCalc.tightened && trailCalc.suggestedStop !== null) {
       suggestedStopLevel = trailCalc.suggestedStop;
+    } else if (protectCalc.tightened && protectCalc.suggestedStop !== null) {
+      suggestedStopLevel = protectCalc.suggestedStop;
     }
-    rationale = `Scaling out ${Math.round(partialQuant.effectiveFraction * 100)}% (${partialQuant.closeSize} units) at +${unrealizedR}R while leaving runner protected.`;
-  } else if (unrealizedR >= spec.minProfitForTrailingR && trailCalc.tightened && trailCalc.suggestedStop !== null) {
+    rationale = `Scaling out ${Math.round(partialQuant.effectiveFraction * 100)}% (${partialQuant.closeSize} units) at +${unrealizedR}R while locking protection on runner.`;
+  } else if (trailStopSignal) {
     action = "TRAIL_STOP";
     suggestedStopLevel = trailCalc.suggestedStop;
     rationale = `Ratcheting ${instrument.assetClass} ATR(${spec.atrTrailMultiplier}x) trailing stop to ${trailCalc.suggestedStop} at +${unrealizedR}R profit.`;
+  } else if (protectProfitSignal) {
+    action = "PROTECT_PROFIT";
+    suggestedStopLevel = protectCalc.suggestedStop;
+    rationale = `Protecting profit (+${unrealizedR}R / MFE +${mfeR}R): moving SL to ${protectCalc.suggestedStop} above/beyond entry cost buffer.`;
   }
   return {
     decisionId: `atd-${crypto2.randomBytes(4).toString("hex")}`,
@@ -1998,8 +2299,21 @@ function evaluateActivePositionDecision(params) {
     executed: false,
     probTargetHit,
     probStopHit,
+    estimateBasis: "HEURISTIC_ESTIMATE",
+    calibrationNote: "P(TP)/P(SL) and EV_hold are uncalibrated heuristic microstructure estimates, not empirically calibrated probabilities.",
     unrealizedR,
+    mfeR,
+    maeR,
+    remainingTargetR,
+    downsideRiskR,
+    remainingCostR,
+    realizedPartialPnl: Number((position.realizedPartialPnl ?? 0).toFixed(2)),
+    marginUsed: position.marginUsed,
     holdingBars: estimatedBarsHeld,
+    timeInPositionMinutes,
+    spreadToAtrPct,
+    higherTfTrend,
+    regime: reg.regime,
     expectedValueHoldR,
     bestAlternativeEpic,
     bestAlternativeEvR,
@@ -2896,18 +3210,77 @@ function inferTickSize(bid, decimalPlacesFactor) {
   }
   return 0.01;
 }
+var PriorityRateLimiter = class {
+  constructor(maxPerSecond = 8, windowMs = 1e3) {
+    this.maxPerSecond = maxPerSecond;
+    this.windowMs = windowMs;
+    this.queues = {
+      P0_RISK_EXIT: [],
+      P1_ENTRY: [],
+      P2_MAINTENANCE: []
+    };
+    this.recentTimestampsMs = [];
+    this.draining = false;
+  }
+  async schedule(priority, task) {
+    await this.acquireSlot(priority);
+    return task();
+  }
+  acquireSlot(priority) {
+    const now = Date.now();
+    this.recentTimestampsMs = this.recentTimestampsMs.filter((t) => now - t < this.windowMs);
+    if (this.recentTimestampsMs.length < this.maxPerSecond && !this.hasHigherPending(priority)) {
+      this.recentTimestampsMs.push(now);
+      return Promise.resolve();
+    }
+    return new Promise((resolve) => {
+      this.queues[priority].push(resolve);
+      this.scheduleDrain();
+    });
+  }
+  hasHigherPending(priority) {
+    if (priority === "P0_RISK_EXIT") return false;
+    if (priority === "P1_ENTRY") return this.queues.P0_RISK_EXIT.length > 0;
+    return this.queues.P0_RISK_EXIT.length > 0 || this.queues.P1_ENTRY.length > 0;
+  }
+  scheduleDrain() {
+    if (this.draining) return;
+    this.draining = true;
+    setTimeout(() => {
+      this.draining = false;
+      this.drain();
+    }, 60);
+  }
+  drain() {
+    const now = Date.now();
+    this.recentTimestampsMs = this.recentTimestampsMs.filter((t) => now - t < this.windowMs);
+    while (this.recentTimestampsMs.length < this.maxPerSecond) {
+      const next = this.queues.P0_RISK_EXIT.shift() ?? this.queues.P1_ENTRY.shift() ?? this.queues.P2_MAINTENANCE.shift();
+      if (!next) break;
+      this.recentTimestampsMs.push(Date.now());
+      next();
+    }
+    if (this.queues.P0_RISK_EXIT.length > 0 || this.queues.P1_ENTRY.length > 0 || this.queues.P2_MAINTENANCE.length > 0) {
+      this.scheduleDrain();
+    }
+  }
+};
+var MAX_EPICS_PER_SOCKET = 40;
+var REST_KEEP_ALIVE_MS = 24e4;
 var CapitalComAdapter = class {
   constructor() {
     this.sessions = {};
     this.preferencesCache = {};
-    this.wsConnections = {};
+    this.wsShards = {};
     this.wsPingTimers = {};
     this.wsReconnectTimers = {};
+    this.keepAliveTimers = {};
     this.wsManualClose = {};
     this.wsReconnectAttempt = {};
     this.subscribedEpics = {};
     this.accountLocks = {};
     this.heldLocksAls = new AsyncLocalStorage();
+    this.rateLimiter = new PriorityRateLimiter(8, 1e3);
     this.onQuoteHandlers = {};
   }
   setReauthHandler(handler) {
@@ -2936,7 +3309,27 @@ var CapitalComAdapter = class {
   clearSession(environment) {
     delete this.sessions[environment];
     delete this.subscribedEpics[environment];
+    const ka = this.keepAliveTimers[environment];
+    if (ka) {
+      clearInterval(ka);
+      delete this.keepAliveTimers[environment];
+    }
     this.clearStreamOnly(environment);
+  }
+  startKeepAliveLoop(environment) {
+    const existing = this.keepAliveTimers[environment];
+    if (existing) clearInterval(existing);
+    const timer = setInterval(() => {
+      if (this.sessions[environment]) {
+        void this.ping(environment).then((ok) => {
+          if (!ok && this.reauthHandler) {
+            void this.reauthHandler(environment);
+          }
+        });
+      }
+    }, REST_KEEP_ALIVE_MS);
+    timer.unref?.();
+    this.keepAliveTimers[environment] = timer;
   }
   async authenticate(environment, creds) {
     const baseUrl = this.getApiHost(environment);
@@ -3036,6 +3429,7 @@ ${wrapped}
       lastUsedAt: Date.now(),
       currentAccountId: body.currentAccountId ?? null
     };
+    this.startKeepAliveLoop(environment);
     const accounts = (body.accounts ?? []).map((a) => ({
       accountId: a.accountId,
       accountName: a.accountName ?? `${environment} Account`,
@@ -3052,41 +3446,43 @@ ${wrapped}
       latencyMs
     };
   }
-  async request(environment, path4, init = {}, allowReauthRetry = true) {
-    let session = this.sessions[environment];
-    if (!session) {
-      if (allowReauthRetry && this.reauthHandler && await this.reauthHandler(environment)) {
-        session = this.sessions[environment];
-      }
+  async request(environment, path5, init = {}, allowReauthRetry = true, priority = "P2_MAINTENANCE") {
+    return this.rateLimiter.schedule(priority, async () => {
+      let session = this.sessions[environment];
       if (!session) {
-        throw new Error(`No active Capital.com ${environment} session`);
+        if (allowReauthRetry && this.reauthHandler && await this.reauthHandler(environment)) {
+          session = this.sessions[environment];
+        }
+        if (!session) {
+          throw new Error(`No active Capital.com ${environment} session`);
+        }
       }
-    }
-    const baseUrl = this.getApiHost(environment);
-    const res = await fetch(`${baseUrl}${path4}`, {
-      ...init,
-      signal: init.signal ?? AbortSignal.timeout(15e3),
-      headers: {
-        "Content-Type": "application/json",
-        "X-CAP-API-KEY": session.apiKey,
-        CST: session.cst,
-        "X-SECURITY-TOKEN": session.securityToken,
-        ...init.headers ?? {}
+      const baseUrl = this.getApiHost(environment);
+      const res = await fetch(`${baseUrl}${path5}`, {
+        ...init,
+        signal: init.signal ?? AbortSignal.timeout(15e3),
+        headers: {
+          "Content-Type": "application/json",
+          "X-CAP-API-KEY": session.apiKey,
+          CST: session.cst,
+          "X-SECURITY-TOKEN": session.securityToken,
+          ...init.headers ?? {}
+        }
+      });
+      session.lastUsedAt = Date.now();
+      if (res.status === 401) {
+        delete this.sessions[environment];
+        if (allowReauthRetry && this.reauthHandler && await this.reauthHandler(environment)) {
+          return this.request(environment, path5, init, false, priority);
+        }
+        throw new Error(`Capital.com ${environment} session expired (401)`);
       }
+      if (!res.ok) {
+        const text = await res.text().catch(() => "");
+        throw new Error(`Capital.com ${environment} API error ${res.status}: ${text.slice(0, 220)}`);
+      }
+      return await res.json();
     });
-    session.lastUsedAt = Date.now();
-    if (res.status === 401) {
-      delete this.sessions[environment];
-      if (allowReauthRetry && this.reauthHandler && await this.reauthHandler(environment)) {
-        return this.request(environment, path4, init, false);
-      }
-      throw new Error(`Capital.com ${environment} session expired (401)`);
-    }
-    if (!res.ok) {
-      const text = await res.text().catch(() => "");
-      throw new Error(`Capital.com ${environment} API error ${res.status}: ${text.slice(0, 220)}`);
-    }
-    return await res.json();
   }
   async ping(environment) {
     if (!this.sessions[environment]) return false;
@@ -3601,6 +3997,8 @@ ${wrapped}
         maxDealSize,
         sizeIncrement,
         minStopDistancePct: Math.max(0.01, minStopDistPct),
+        minStopDistanceValue: minStopVal,
+        decimalPlacesFactor: typeof snap?.decimalPlacesFactor === "number" ? snap.decimalPlacesFactor : void 0,
         leverageMax,
         marginFactorPct,
         supportsMarket: true,
@@ -3758,6 +4156,49 @@ ${wrapped}
     }
     return { orders, quotes };
   }
+  async fetchTransactions(environment, fromIso, toIso) {
+    const params = new URLSearchParams();
+    if (fromIso) params.set("from", fromIso.slice(0, 19));
+    if (toIso) params.set("to", toIso.slice(0, 19));
+    const qs = params.toString();
+    const data = await this.request(environment, `/history/transactions${qs ? `?${qs}` : ""}`);
+    return (data.transactions ?? []).filter((t) => Boolean(t.reference || t.dealId || t.dateUtc || t.date)).map((t, idx) => {
+      const rawDate = t.dateUtc ?? t.date ?? (/* @__PURE__ */ new Date()).toISOString();
+      const isoDate = rawDate.endsWith("Z") || rawDate.includes("+") ? rawDate : `${rawDate}Z`;
+      const amount = Number(t.amount ?? 0);
+      const sizeVal = t.size !== void 0 ? Number(t.size) : void 0;
+      return {
+        reference: t.reference ?? `${t.dealId ?? "tx"}-${rawDate}-${idx}`,
+        dealId: t.dealId,
+        instrumentName: t.instrumentName,
+        transactionType: (t.transactionType ?? "TRADE").toUpperCase(),
+        size: Number.isFinite(sizeVal) ? sizeVal : void 0,
+        currency: (t.currency ?? "USD").toUpperCase(),
+        amount: Number.isFinite(amount) ? amount : 0,
+        dateUtc: Number.isNaN(Date.parse(isoDate)) ? (/* @__PURE__ */ new Date()).toISOString() : isoDate,
+        status: t.status,
+        note: t.note
+      };
+    });
+  }
+  async fetchActivity(environment, fromIso, toIso) {
+    const params = new URLSearchParams({ detailed: "true" });
+    if (fromIso) params.set("from", fromIso.slice(0, 19));
+    if (toIso) params.set("to", toIso.slice(0, 19));
+    const data = await this.request(environment, `/history/activity?${params.toString()}`);
+    return (data.activities ?? []).map((a) => {
+      const rawDate = a.dateUtc ?? a.date ?? (/* @__PURE__ */ new Date()).toISOString();
+      const isoDate = rawDate.endsWith("Z") || rawDate.includes("+") ? rawDate : `${rawDate}Z`;
+      return {
+        dealId: a.dealId,
+        epic: a.epic,
+        type: (a.type ?? "ACTIVITY").toUpperCase(),
+        status: (a.status ?? "UNKNOWN").toUpperCase(),
+        dateUtc: Number.isNaN(Date.parse(isoDate)) ? (/* @__PURE__ */ new Date()).toISOString() : isoDate,
+        details: a.details
+      };
+    });
+  }
   sanitizeNumeric(value) {
     return Number(value.toFixed(6));
   }
@@ -3785,7 +4226,8 @@ ${wrapped}
             method: "POST",
             body: JSON.stringify(payload2)
           },
-          false
+          false,
+          "P1_ENTRY"
         );
       }
       const payload = {
@@ -3808,7 +4250,8 @@ ${wrapped}
           method: "POST",
           body: JSON.stringify(payload)
         },
-        false
+        false,
+        "P1_ENTRY"
       );
     });
   }
@@ -3847,7 +4290,9 @@ ${wrapped}
       () => this.request(
         environment,
         `/positions/${encodeURIComponent(dealId)}`,
-        { method: "DELETE" }
+        { method: "DELETE" },
+        true,
+        "P0_RISK_EXIT"
       )
     );
   }
@@ -3868,7 +4313,9 @@ ${wrapped}
         {
           method: "PUT",
           body: JSON.stringify(body)
-        }
+        },
+        true,
+        "P0_RISK_EXIT"
       )
     );
   }
@@ -3879,7 +4326,9 @@ ${wrapped}
       () => this.request(
         environment,
         `/workingorders/${encodeURIComponent(dealId)}`,
-        { method: "DELETE" }
+        { method: "DELETE" },
+        true,
+        "P0_RISK_EXIT"
       )
     );
   }
@@ -3887,107 +4336,110 @@ ${wrapped}
     const session = this.sessions[environment];
     if (!session || epics.length === 0) return;
     this.clearStreamOnly(environment);
-    const cappedEpics = Array.from(new Set(epics)).slice(0, 40);
-    this.subscribedEpics[environment] = cappedEpics;
+    const uniqueEpics = Array.from(new Set(epics)).slice(0, 120);
+    this.subscribedEpics[environment] = uniqueEpics;
     this.onQuoteHandlers[environment] = onQuote;
     this.wsManualClose[environment] = false;
-    const ws = new WebSocket(CAPITAL_WS_URL);
-    this.wsConnections[environment] = ws;
-    ws.on("open", () => {
-      const liveSession = this.sessions[environment];
-      if (!liveSession) {
-        ws.close();
-        return;
-      }
-      ws.send(
-        JSON.stringify({
-          destination: "marketData.subscribe",
-          correlationId: `sub-${Date.now()}`,
-          cst: liveSession.cst,
-          securityToken: liveSession.securityToken,
-          payload: { epics: cappedEpics }
-        })
-      );
-      this.streamEventHandler?.(
-        environment,
-        "CONNECTED",
-        `Capital.com ${environment} WebSocket subscribed to ${cappedEpics.length} real-time epics`
-      );
-      this.wsPingTimers[environment] = setInterval(() => {
-        const s = this.sessions[environment];
-        if (ws.readyState === WebSocket.OPEN && s) {
-          ws.send(
-            JSON.stringify({
-              destination: "ping",
-              correlationId: `ping-${Date.now()}`,
-              cst: s.cst,
-              securityToken: s.securityToken
-            })
-          );
+    const shards = [];
+    for (let i = 0; i < uniqueEpics.length; i += MAX_EPICS_PER_SOCKET) {
+      shards.push(uniqueEpics.slice(i, i + MAX_EPICS_PER_SOCKET));
+    }
+    const activeShards = [];
+    const activePingTimers = [];
+    this.wsShards[environment] = activeShards;
+    this.wsPingTimers[environment] = activePingTimers;
+    shards.forEach((shardEpics, shardIndex) => {
+      const ws = new WebSocket(CAPITAL_WS_URL);
+      activeShards.push(ws);
+      ws.on("open", () => {
+        const liveSession = this.sessions[environment];
+        if (!liveSession) {
+          ws.close();
+          return;
         }
-      }, 5e4);
-    });
-    ws.on("message", (raw) => {
-      try {
-        const msg = JSON.parse(raw.toString());
-        if (msg.destination === "quote" && msg.payload?.epic) {
-          this.wsReconnectAttempt[environment] = 0;
-          const bid = msg.payload.bid;
-          const ask = msg.payload.ofr;
-          if (typeof bid === "number" && typeof ask === "number") {
-            onQuote({
-              brokerEpic: msg.payload.epic,
-              bid,
-              ask,
-              bidQty: typeof msg.payload.bidQty === "number" ? msg.payload.bidQty : null,
-              askQty: typeof msg.payload.ofrQty === "number" ? msg.payload.ofrQty : null,
-              timestamp: msg.payload.timestamp ? new Date(msg.payload.timestamp).toISOString() : (/* @__PURE__ */ new Date()).toISOString()
-            });
+        ws.send(
+          JSON.stringify({
+            destination: "marketData.subscribe",
+            correlationId: `sub-${shardIndex}-${Date.now()}`,
+            cst: liveSession.cst,
+            securityToken: liveSession.securityToken,
+            payload: { epics: shardEpics }
+          })
+        );
+        this.streamEventHandler?.(
+          environment,
+          "CONNECTED",
+          `Capital.com ${environment} WebSocket shard #${shardIndex + 1}/${shards.length} subscribed to ${shardEpics.length} real-time epics`
+        );
+        const pingTimer = setInterval(() => {
+          const s = this.sessions[environment];
+          if (ws.readyState === WebSocket.OPEN && s) {
+            ws.send(
+              JSON.stringify({
+                destination: "ping",
+                correlationId: `ping-${shardIndex}-${Date.now()}`,
+                cst: s.cst,
+                securityToken: s.securityToken
+              })
+            );
           }
-        } else if (msg.destination && msg.destination !== "ping") {
-          this.wsReconnectAttempt[environment] = 0;
+        }, 5e4);
+        pingTimer.unref?.();
+        activePingTimers.push(pingTimer);
+      });
+      ws.on("message", (raw) => {
+        try {
+          const msg = JSON.parse(raw.toString());
+          if (msg.destination === "quote" && msg.payload?.epic) {
+            this.wsReconnectAttempt[environment] = 0;
+            const bid = msg.payload.bid;
+            const ask = msg.payload.ofr;
+            if (typeof bid === "number" && typeof ask === "number") {
+              onQuote({
+                brokerEpic: msg.payload.epic,
+                bid,
+                ask,
+                bidQty: typeof msg.payload.bidQty === "number" ? msg.payload.bidQty : null,
+                askQty: typeof msg.payload.ofrQty === "number" ? msg.payload.ofrQty : null,
+                timestamp: msg.payload.timestamp ? new Date(msg.payload.timestamp).toISOString() : (/* @__PURE__ */ new Date()).toISOString()
+              });
+            }
+          } else if (msg.destination && msg.destination !== "ping") {
+            this.wsReconnectAttempt[environment] = 0;
+          }
+        } catch {
         }
-      } catch {
-      }
-    });
-    ws.on("close", (code) => {
-      const pingTimer = this.wsPingTimers[environment];
-      if (pingTimer) {
-        clearInterval(pingTimer);
-        delete this.wsPingTimers[environment];
-      }
-      if (this.wsConnections[environment] === ws) {
-        delete this.wsConnections[environment];
-      }
-      if (this.wsManualClose[environment]) return;
-      const attempt = (this.wsReconnectAttempt[environment] ?? 0) + 1;
-      this.wsReconnectAttempt[environment] = attempt;
-      const delayMs = Math.min(3e4, 3e3 * Math.pow(2, Math.min(attempt - 1, 3)));
-      this.streamEventHandler?.(
-        environment,
-        "WARNING",
-        `Capital.com ${environment} WebSocket closed (${code}); scheduling reconnect in ${Math.round(delayMs / 1e3)}s`
-      );
-      if (this.wsReconnectTimers[environment]) {
-        clearTimeout(this.wsReconnectTimers[environment]);
-      }
-      this.wsReconnectTimers[environment] = setTimeout(async () => {
-        delete this.wsReconnectTimers[environment];
-        if (!this.hasActiveSession(environment) && this.reauthHandler) {
-          await this.reauthHandler(environment);
-        }
-        const handler = this.onQuoteHandlers[environment];
-        const savedEpics = this.subscribedEpics[environment];
-        if (this.sessions[environment] && handler && savedEpics && savedEpics.length > 0) {
-          this.connectStreaming(environment, savedEpics, handler);
-        }
-      }, delayMs);
-    });
-    ws.on("error", () => {
+      });
+      ws.on("close", (code) => {
+        if (this.wsManualClose[environment]) return;
+        if (this.wsReconnectTimers[environment]) return;
+        const attempt = (this.wsReconnectAttempt[environment] ?? 0) + 1;
+        this.wsReconnectAttempt[environment] = attempt;
+        const delayMs = Math.min(3e4, 3e3 * Math.pow(2, Math.min(attempt - 1, 3)));
+        this.streamEventHandler?.(
+          environment,
+          "WARNING",
+          `Capital.com ${environment} WebSocket shard #${shardIndex + 1} closed (${code}); scheduling reconnect in ${Math.round(delayMs / 1e3)}s`
+        );
+        this.wsReconnectTimers[environment] = setTimeout(async () => {
+          delete this.wsReconnectTimers[environment];
+          if (!this.hasActiveSession(environment) && this.reauthHandler) {
+            await this.reauthHandler(environment);
+          }
+          const handler = this.onQuoteHandlers[environment];
+          const savedEpics = this.subscribedEpics[environment];
+          if (this.sessions[environment] && handler && savedEpics && savedEpics.length > 0) {
+            this.connectStreaming(environment, savedEpics, handler);
+          }
+        }, delayMs);
+      });
+      ws.on("error", () => {
+      });
     });
   }
   isStreamConnected(environment) {
-    return this.wsConnections[environment]?.readyState === WebSocket.OPEN;
+    const shards = this.wsShards[environment] ?? [];
+    return shards.some((ws) => ws.readyState === WebSocket.OPEN);
   }
   clearStreamOnly(environment) {
     this.wsManualClose[environment] = true;
@@ -3996,24 +4448,629 @@ ${wrapped}
       clearTimeout(reconnectTimer);
       delete this.wsReconnectTimers[environment];
     }
-    const timer = this.wsPingTimers[environment];
-    if (timer) {
+    const timers = this.wsPingTimers[environment] ?? [];
+    for (const timer of timers) {
       clearInterval(timer);
-      delete this.wsPingTimers[environment];
     }
-    const ws = this.wsConnections[environment];
-    if (ws) {
+    delete this.wsPingTimers[environment];
+    const shards = this.wsShards[environment] ?? [];
+    for (const ws of shards) {
       try {
         ws.close();
       } catch {
       }
-      delete this.wsConnections[environment];
     }
+    delete this.wsShards[environment];
   }
 };
 
-// server/executionOrchestrator.ts
+// server/doubleEntryLedger.ts
 import crypto4 from "crypto";
+
+// server/smcDetector.ts
+function inferDecimalPlacesFromInstrument(instrument, quote, candles) {
+  const factor = instrument?.spec.decimalPlacesFactor;
+  if (typeof factor === "number" && factor > 0) {
+    if (factor >= 10) {
+      const logVal = Math.round(Math.log10(factor));
+      if (logVal >= 0 && logVal <= 6) return logVal;
+    }
+    if (factor >= 0 && factor <= 6 && Number.isInteger(factor)) {
+      return factor;
+    }
+  }
+  const tick = instrument?.spec.tickSize;
+  if (tick && tick > 0) {
+    const s = tick.toString();
+    if (s.includes(".")) return Math.min(6, s.split(".")[1].length);
+  }
+  const refPrice = quote?.bid ?? candles?.[candles.length - 1]?.closeBid ?? 100;
+  if (refPrice < 5) return 5;
+  if (refPrice < 250) return 3;
+  return 2;
+}
+function calculatePipsBetweenPrices(epic, entryPrice, currentPrice, direction) {
+  const diff = direction === "BUY" ? currentPrice - entryPrice : entryPrice - currentPrice;
+  const upper = epic.toUpperCase();
+  if (upper.includes("OIL") || upper.includes("USOIL") || upper.includes("WTI") || upper.includes("BRENT")) {
+    return Number((diff * 100).toFixed(1));
+  }
+  if (upper.includes("JPY")) {
+    return Number((diff * 100).toFixed(1));
+  }
+  if (upper.includes("GOLD") || upper.includes("XAU") || upper.includes("SILVER") || upper.includes("US100") || upper.includes("US500")) {
+    return Number((diff * 10).toFixed(1));
+  }
+  return Number((diff * 1e4).toFixed(1));
+}
+function calculateSpreadPips(epic, spreadRaw) {
+  if (!Number.isFinite(spreadRaw) || spreadRaw <= 0) return 0;
+  return Math.abs(calculatePipsBetweenPrices(epic, 0, spreadRaw, "BUY"));
+}
+var SMCMarketDetector = class {
+  constructor(fvgMinSizeOverride, swingLookback = 3) {
+    this.fvgMinSizeOverride = fvgMinSizeOverride;
+    this.swingLookback = swingLookback;
+  }
+  roundDec(val, decimals) {
+    return Number(val.toFixed(Math.min(6, Math.max(0, decimals))));
+  }
+  detectFvgs(candles, decimals, minGap, currentPrice) {
+    const fvgs = [];
+    if (candles.length < 3) return fvgs;
+    for (let i = 2; i < candles.length; i++) {
+      const c1 = candles[i - 2];
+      const c3 = candles[i];
+      if (c3.lowBid > c1.highBid) {
+        const gapSize = this.roundDec(c3.lowBid - c1.highBid, decimals);
+        if (gapSize >= minGap) {
+          const top = this.roundDec(c3.lowBid, decimals);
+          const bottom = this.roundDec(c1.highBid, decimals);
+          const subsequent = candles.slice(i + 1);
+          const isMitigated = subsequent.some((b) => b.lowBid <= bottom) || currentPrice <= bottom;
+          fvgs.push({
+            direction: "BULLISH",
+            top,
+            bottom,
+            gapSize,
+            isMitigated
+          });
+        }
+      } else if (c3.highBid < c1.lowBid) {
+        const gapSize = this.roundDec(c1.lowBid - c3.highBid, decimals);
+        if (gapSize >= minGap) {
+          const top = this.roundDec(c1.lowBid, decimals);
+          const bottom = this.roundDec(c3.highBid, decimals);
+          const subsequent = candles.slice(i + 1);
+          const isMitigated = subsequent.some((b) => b.highBid >= top) || currentPrice >= top;
+          fvgs.push({
+            direction: "BEARISH",
+            top,
+            bottom,
+            gapSize,
+            isMitigated
+          });
+        }
+      }
+    }
+    return fvgs.slice(-5);
+  }
+  detectOrderBlocks(candles, decimals) {
+    const obs = [];
+    if (candles.length < 4) return obs;
+    for (let i = 1; i < candles.length - 1; i++) {
+      const prevC = candles[i];
+      const currC = candles[i + 1];
+      const bodyPrev = Math.abs(prevC.closeBid - prevC.openBid);
+      const bodyCurr = Math.abs(currC.closeBid - currC.openBid);
+      const safePrev = Math.max(bodyPrev, prevC.closeBid * 5e-5, 1e-4);
+      if (prevC.closeBid < prevC.openBid && currC.closeBid > currC.openBid && bodyCurr > bodyPrev * 1.4 && currC.closeBid > prevC.highBid) {
+        obs.push({
+          direction: "BULLISH",
+          high: this.roundDec(prevC.highBid, decimals),
+          low: this.roundDec(prevC.lowBid, decimals),
+          strength: Number((bodyCurr / safePrev).toFixed(2))
+        });
+      } else if (prevC.closeBid > prevC.openBid && currC.closeBid < currC.openBid && bodyCurr > bodyPrev * 1.4 && currC.closeBid < prevC.lowBid) {
+        obs.push({
+          direction: "BEARISH",
+          high: this.roundDec(prevC.highBid, decimals),
+          low: this.roundDec(prevC.lowBid, decimals),
+          strength: Number((bodyCurr / safePrev).toFixed(2))
+        });
+      }
+    }
+    return obs.slice(-4);
+  }
+  detectPingPongPivots(candles, decimals, epic) {
+    if (candles.length < this.swingLookback * 2 + 1) {
+      return {
+        lastSwingHigh: null,
+        lastSwingLow: null,
+        isTrendExplosion: false,
+        consecutiveDirection: "MIXED",
+        recentMoveMagnitude: 0
+      };
+    }
+    const recent = candles.slice(-15);
+    let swingHigh = -Infinity;
+    let swingLow = Infinity;
+    for (const bar of recent) {
+      if (bar.highBid > swingHigh) swingHigh = bar.highBid;
+      if (bar.lowBid < swingLow) swingLow = bar.lowBid;
+    }
+    const last3 = candles.slice(-3);
+    const consecutiveBull = last3.every((c) => c.closeBid > c.openBid);
+    const consecutiveBear = last3.every((c) => c.closeBid < c.openBid);
+    const totalMove = Math.abs(last3[last3.length - 1].closeBid - last3[0].openBid);
+    const lookWindow = candles.slice(-12);
+    const avgRange = lookWindow.reduce((sum, c) => sum + Math.max(0, c.highBid - c.lowBid), 0) / Math.max(1, lookWindow.length);
+    const oilFloor = epic.toUpperCase().includes("OIL") ? 0.25 : avgRange * 2.6;
+    const explosionThreshold = Math.max(oilFloor, avgRange * 2.4);
+    const isTrendExplosion = (consecutiveBull || consecutiveBear) && totalMove > explosionThreshold;
+    return {
+      lastSwingHigh: Number.isFinite(swingHigh) ? this.roundDec(swingHigh, decimals) : null,
+      lastSwingLow: Number.isFinite(swingLow) ? this.roundDec(swingLow, decimals) : null,
+      isTrendExplosion,
+      consecutiveDirection: consecutiveBull ? "BULL" : consecutiveBear ? "BEAR" : "MIXED",
+      recentMoveMagnitude: this.roundDec(totalMove, decimals)
+    };
+  }
+  analyze(params) {
+    const sorted = [...params.candles].sort(
+      (a, b) => (Date.parse(a.timestamp) || 0) - (Date.parse(b.timestamp) || 0)
+    );
+    const decimals = inferDecimalPlacesFromInstrument(params.instrument, params.quote, sorted);
+    const currentPrice = this.roundDec(
+      params.quote?.bid ?? sorted[sorted.length - 1]?.closeBid ?? 0,
+      decimals
+    );
+    const minGap = this.fvgMinSizeOverride ?? (params.epic.toUpperCase().includes("OIL") ? 0.015 : Math.max(1e-4, Number((currentPrice * 2e-4).toFixed(decimals))));
+    const rawSpread = params.quote && params.quote.ask >= params.quote.bid ? params.quote.ask - params.quote.bid : 0;
+    return {
+      epic: params.epic,
+      currentPrice,
+      decimalPlaces: decimals,
+      spreadPips: calculateSpreadPips(params.epic, rawSpread),
+      fvgs: this.detectFvgs(sorted, decimals, minGap, currentPrice),
+      orderBlocks: this.detectOrderBlocks(sorted, decimals),
+      pivots: this.detectPingPongPivots(sorted, decimals, params.epic),
+      computedAt: (/* @__PURE__ */ new Date()).toISOString()
+    };
+  }
+};
+
+// server/doubleEntryLedger.ts
+var GL_SCALE = 1e8;
+var CHART_OF_ACCOUNTS = {
+  "1010": "Cash & Settled Equity",
+  "1020": "Encumbered Initial Margin",
+  "1030": "Unrealized Mark-to-Market PnL",
+  "3010": "Owner Capital & Demo Top-Up",
+  "4010": "Realized Trading Gains",
+  "5010": "Realized Trading Losses",
+  "5020": "Overnight Swap & Financing",
+  "5030": "Spread & Commission Costs"
+};
+function toScaled(value) {
+  if (!Number.isFinite(value)) return 0;
+  return Math.round(value * GL_SCALE);
+}
+function fromScaled(scaled) {
+  if (!Number.isFinite(scaled)) return 0;
+  return Number((scaled / GL_SCALE).toFixed(8));
+}
+function postJournalBatch(state, params) {
+  if (!state.glBatches) state.glBatches = [];
+  const existing = state.glBatches.find((b) => b.externalRef === params.externalRef);
+  if (existing) return existing;
+  const batchId = `glb-${crypto4.randomBytes(5).toString("hex")}`;
+  let totalDebitScaled = 0;
+  let totalCreditScaled = 0;
+  const entries = params.lines.filter((l) => l.debitScaled > 0 || l.creditScaled > 0).map((line, idx) => {
+    const debitScaled = Math.round(line.debitScaled);
+    const creditScaled = Math.round(line.creditScaled);
+    if (debitScaled < 0 || creditScaled < 0) {
+      throw new Error(`Negative journal amount rejected on account ${line.accountCode}`);
+    }
+    totalDebitScaled += debitScaled;
+    totalCreditScaled += creditScaled;
+    return {
+      entryId: `${batchId}-e${idx + 1}`,
+      batchId,
+      accountCode: line.accountCode,
+      accountName: CHART_OF_ACCOUNTS[line.accountCode],
+      debitScaled,
+      creditScaled,
+      currency: line.currency ?? "USD",
+      memo: line.memo
+    };
+  });
+  if (totalDebitScaled !== totalCreditScaled) {
+    throw new Error(
+      `Double-Entry invariant violation in ${params.eventType}: debits (${totalDebitScaled}) != credits (${totalCreditScaled})`
+    );
+  }
+  const batch = {
+    batchId,
+    externalRef: params.externalRef,
+    environment: params.environment,
+    accountId: params.accountId,
+    eventType: params.eventType,
+    dealId: params.dealId,
+    positionId: params.positionId,
+    brokerEpic: params.brokerEpic,
+    totalDebitScaled,
+    totalCreditScaled,
+    isBalanced: totalDebitScaled === totalCreditScaled,
+    entries,
+    createdAt: (/* @__PURE__ */ new Date()).toISOString(),
+    note: params.note
+  };
+  state.glBatches.unshift(batch);
+  if (state.glBatches.length > 500) {
+    state.glBatches.length = 500;
+  }
+  return batch;
+}
+function postDemoTopUpBatch(state, params) {
+  const scaled = Math.max(0, toScaled(params.amountUsd));
+  if (scaled <= 0) {
+    throw new Error("Top-up amount must be greater than zero.");
+  }
+  return postJournalBatch(state, {
+    externalRef: params.externalRef ?? `topup-${params.accountId}-${Date.now()}`,
+    environment: params.environment,
+    accountId: params.accountId,
+    eventType: "DEMO_TOPUP",
+    note: `${params.environment} Demo Capital Top-Up ($${params.amountUsd.toFixed(2)}) by ${params.actor}`,
+    lines: [
+      {
+        accountCode: "1010",
+        debitScaled: scaled,
+        creditScaled: 0,
+        currency: params.currency ?? "USD",
+        memo: `Cash top-up credited by ${params.actor}`
+      },
+      {
+        accountCode: "3010",
+        debitScaled: 0,
+        creditScaled: scaled,
+        currency: params.currency ?? "USD",
+        memo: `Owner capital / Demo replenishment`
+      }
+    ]
+  });
+}
+function postOpenMarginEncumbranceBatch(state, params) {
+  const marginScaled = Math.max(0, toScaled(params.marginUsd));
+  const commScaled = Math.max(0, toScaled(params.commissionUsd ?? 0));
+  if (marginScaled === 0 && commScaled === 0) return null;
+  const lines = [];
+  if (marginScaled > 0) {
+    lines.push(
+      {
+        accountCode: "1020",
+        debitScaled: marginScaled,
+        creditScaled: 0,
+        currency: params.currency,
+        memo: `Encumber initial margin for ${params.brokerEpic} (${params.dealId})`
+      },
+      {
+        accountCode: "1010",
+        debitScaled: 0,
+        creditScaled: marginScaled,
+        currency: params.currency,
+        memo: `Cash encumbered for open margin (${params.dealId})`
+      }
+    );
+  }
+  if (commScaled > 0) {
+    lines.push(
+      {
+        accountCode: "5030",
+        debitScaled: commScaled,
+        creditScaled: 0,
+        currency: params.currency,
+        memo: `Entry spread/commission fee (${params.brokerEpic})`
+      },
+      {
+        accountCode: "1010",
+        debitScaled: 0,
+        creditScaled: commScaled,
+        currency: params.currency,
+        memo: `Cash debited for entry commission (${params.dealId})`
+      }
+    );
+  }
+  return postJournalBatch(state, {
+    externalRef: `open-${params.positionId}`,
+    environment: params.environment,
+    accountId: params.accountId,
+    eventType: "OPEN_MARGIN_ENCUMBRANCE",
+    dealId: params.dealId,
+    positionId: params.positionId,
+    brokerEpic: params.brokerEpic,
+    note: `Margin encumbrance on open ${params.brokerEpic} (${params.dealId})`,
+    lines
+  });
+}
+function postCloseSettlementBatch(state, params) {
+  const marginScaled = Math.max(0, toScaled(params.releasedMarginUsd));
+  const pnlScaled = toScaled(params.realizedPnlUsd);
+  const swapScaled = toScaled(params.swapUsd ?? 0);
+  const commScaled = Math.max(0, toScaled(params.commissionUsd ?? 0));
+  const lines = [];
+  if (marginScaled > 0) {
+    lines.push(
+      {
+        accountCode: "1010",
+        debitScaled: marginScaled,
+        creditScaled: 0,
+        currency: params.currency,
+        memo: `Release margin back to cash (${params.brokerEpic})`
+      },
+      {
+        accountCode: "1020",
+        debitScaled: 0,
+        creditScaled: marginScaled,
+        currency: params.currency,
+        memo: `Clear encumbered margin (${params.dealId})`
+      }
+    );
+  }
+  if (pnlScaled > 0) {
+    lines.push(
+      {
+        accountCode: "1010",
+        debitScaled: pnlScaled,
+        creditScaled: 0,
+        currency: params.currency,
+        memo: `Realized gain settled to cash (${params.brokerEpic})`
+      },
+      {
+        accountCode: "4010",
+        debitScaled: 0,
+        creditScaled: pnlScaled,
+        currency: params.currency,
+        memo: `Realized gain recognized (${params.dealId})`
+      }
+    );
+  } else if (pnlScaled < 0) {
+    const absLoss = Math.abs(pnlScaled);
+    lines.push(
+      {
+        accountCode: "5010",
+        debitScaled: absLoss,
+        creditScaled: 0,
+        currency: params.currency,
+        memo: `Realized trading loss recognized (${params.brokerEpic})`
+      },
+      {
+        accountCode: "1010",
+        debitScaled: 0,
+        creditScaled: absLoss,
+        currency: params.currency,
+        memo: `Cash settled for realized loss (${params.dealId})`
+      }
+    );
+  }
+  if (swapScaled > 0) {
+    lines.push(
+      {
+        accountCode: "5020",
+        debitScaled: swapScaled,
+        creditScaled: 0,
+        currency: params.currency,
+        memo: `Overnight swap debit (${params.brokerEpic})`
+      },
+      {
+        accountCode: "1010",
+        debitScaled: 0,
+        creditScaled: swapScaled,
+        currency: params.currency,
+        memo: `Cash settled for overnight swap`
+      }
+    );
+  } else if (swapScaled < 0) {
+    const swapCredit = Math.abs(swapScaled);
+    lines.push(
+      {
+        accountCode: "1010",
+        debitScaled: swapCredit,
+        creditScaled: 0,
+        currency: params.currency,
+        memo: `Overnight swap credit (${params.brokerEpic})`
+      },
+      {
+        accountCode: "5020",
+        debitScaled: 0,
+        creditScaled: swapCredit,
+        currency: params.currency,
+        memo: `Overnight swap credit offset`
+      }
+    );
+  }
+  if (commScaled > 0) {
+    lines.push(
+      {
+        accountCode: "5030",
+        debitScaled: commScaled,
+        creditScaled: 0,
+        currency: params.currency,
+        memo: `Exit commission / spread cost (${params.brokerEpic})`
+      },
+      {
+        accountCode: "1010",
+        debitScaled: 0,
+        creditScaled: commScaled,
+        currency: params.currency,
+        memo: `Cash debited for exit cost`
+      }
+    );
+  }
+  if (lines.length === 0) return null;
+  return postJournalBatch(state, {
+    externalRef: `${params.isPartial ? "pclose" : "close"}-${params.positionId}-${params.externalRefSuffix ?? Date.now()}`,
+    environment: params.environment,
+    accountId: params.accountId,
+    eventType: params.isPartial ? "PARTIAL_CLOSE_SETTLEMENT" : "CLOSE_REALIZED_SETTLEMENT",
+    dealId: params.dealId,
+    positionId: params.positionId,
+    brokerEpic: params.brokerEpic,
+    note: `${params.isPartial ? "Partial close" : "Full close"} settlement for ${params.brokerEpic} (${params.dealId})`,
+    lines
+  });
+}
+function computeTrialBalance(batches = []) {
+  const totals = /* @__PURE__ */ new Map();
+  for (const code of Object.keys(CHART_OF_ACCOUNTS)) {
+    totals.set(code, { debit: 0, credit: 0 });
+  }
+  for (const batch of batches) {
+    for (const entry of batch.entries) {
+      const row = totals.get(entry.accountCode);
+      if (row) {
+        row.debit += entry.debitScaled;
+        row.credit += entry.creditScaled;
+      }
+    }
+  }
+  return Object.keys(CHART_OF_ACCOUNTS).map((code) => {
+    const t = totals.get(code);
+    return {
+      accountCode: code,
+      accountName: CHART_OF_ACCOUNTS[code],
+      debitTotal: fromScaled(t.debit),
+      creditTotal: fromScaled(t.credit),
+      netBalance: fromScaled(t.debit - t.credit)
+    };
+  });
+}
+function verifyLedgerIntegrity(batches = []) {
+  let totalDebitScaled = 0;
+  let totalCreditScaled = 0;
+  const unbalancedBatchIds = [];
+  for (const b of batches) {
+    let bDebit = 0;
+    let bCredit = 0;
+    for (const e of b.entries) {
+      bDebit += e.debitScaled;
+      bCredit += e.creditScaled;
+    }
+    totalDebitScaled += bDebit;
+    totalCreditScaled += bCredit;
+    if (bDebit !== bCredit || bDebit !== b.totalDebitScaled || bCredit !== b.totalCreditScaled) {
+      unbalancedBatchIds.push(b.batchId);
+    }
+  }
+  return {
+    balanced: totalDebitScaled === totalCreditScaled && unbalancedBatchIds.length === 0,
+    totalDebitScaled,
+    totalCreditScaled,
+    unbalancedBatchIds
+  };
+}
+function createTradeDossier(state, params) {
+  if (!state.tradeDossiers) state.tradeDossiers = [];
+  const dossier = {
+    dossierId: `dos-${crypto4.randomBytes(5).toString("hex")}`,
+    positionId: params.positionId,
+    dealId: params.dealId,
+    environment: params.environment,
+    accountId: params.accountId,
+    brokerEpic: params.brokerEpic,
+    direction: params.direction,
+    origin: params.origin,
+    skillId: params.skillId,
+    conflictPolicy: params.conflictPolicy ?? "DOMINANT_CONVICTION_SIZE_HAIRCUT",
+    sizeMultiplier: params.sizeMultiplier ?? 1,
+    requestedSize: params.requestedSize,
+    executedPrice: params.executedPrice,
+    stopLoss: params.stopLoss,
+    takeProfit: params.takeProfit,
+    maeScaled: 0,
+    mfeScaled: 0,
+    maxFavorablePips: 0,
+    maxAdversePips: 0,
+    slippagePips: Number((params.slippagePips ?? 0).toFixed(2)),
+    entrySpreadPips: Number((params.entrySpreadPips ?? 0).toFixed(2)),
+    realizedPnlScaled: 0,
+    realizedPips: 0,
+    status: "OPEN",
+    entryRationale: params.entryRationale,
+    adjudicationSnapshot: params.adjudicationSnapshot ?? null,
+    suppressedTheses: params.suppressedTheses ?? params.adjudicationSnapshot?.suppressedTheses ?? [],
+    riskChecksSummary: params.riskChecksSummary ?? [],
+    supervisionTimeline: [
+      {
+        timestamp: (/* @__PURE__ */ new Date()).toISOString(),
+        action: "OPENED",
+        detail: `${params.direction} ${params.requestedSize} ${params.brokerEpic} @ ${params.executedPrice}`
+      }
+    ],
+    openedAt: (/* @__PURE__ */ new Date()).toISOString(),
+    closedAt: null
+  };
+  state.tradeDossiers.unshift(dossier);
+  if (state.tradeDossiers.length > 300) {
+    state.tradeDossiers.length = 300;
+  }
+  return dossier;
+}
+function updateDossierExcursion(state, params) {
+  const dossier = state.tradeDossiers?.find(
+    (d) => d.positionId === params.positionId && d.status === "OPEN"
+  );
+  if (!dossier) return;
+  const pnlScaled = toScaled(params.unrealizedPnlUsd);
+  if (pnlScaled > dossier.mfeScaled) {
+    dossier.mfeScaled = pnlScaled;
+  }
+  if (pnlScaled < dossier.maeScaled) {
+    dossier.maeScaled = pnlScaled;
+  }
+  const pips = calculatePipsBetweenPrices(
+    params.brokerEpic,
+    params.entryPrice,
+    params.currentPrice,
+    params.direction
+  );
+  if (pips > dossier.maxFavorablePips) {
+    dossier.maxFavorablePips = Number(pips.toFixed(1));
+  }
+  if (pips < dossier.maxAdversePips) {
+    dossier.maxAdversePips = Number(pips.toFixed(1));
+  }
+}
+function appendDossierSupervisionEvent(state, params) {
+  const dossier = state.tradeDossiers?.find((d) => d.positionId === params.positionId);
+  if (!dossier) return;
+  dossier.supervisionTimeline.push({
+    timestamp: (/* @__PURE__ */ new Date()).toISOString(),
+    action: params.action,
+    detail: params.detail
+  });
+  if (dossier.supervisionTimeline.length > 60) {
+    dossier.supervisionTimeline.shift();
+  }
+}
+function closeTradeDossier(state, params) {
+  const dossier = state.tradeDossiers?.find((d) => d.positionId === params.positionId);
+  if (!dossier) return;
+  dossier.status = "CLOSED";
+  dossier.realizedPnlScaled = toScaled(params.realizedPnlUsd);
+  dossier.realizedPips = Number(params.realizedPips.toFixed(1));
+  dossier.closedAt = (/* @__PURE__ */ new Date()).toISOString();
+  dossier.supervisionTimeline.push({
+    timestamp: dossier.closedAt,
+    action: "CLOSED",
+    detail: `${params.closeReason} \xB7 Realized $${params.realizedPnlUsd.toFixed(2)} (${params.realizedPips >= 0 ? "+" : ""}${params.realizedPips.toFixed(1)} Pips)`
+  });
+}
+
+// server/executionOrchestrator.ts
+import crypto5 from "crypto";
 var ExecutionOrchestrator = class {
   constructor(store2, riskEngine) {
     this.store = store2;
@@ -4023,7 +5080,7 @@ var ExecutionOrchestrator = class {
     const inst = this.store.state.instruments.find(
       (i) => i.instrumentId === intent.instrumentId || i.brokerEpic === intent.instrumentId
     );
-    const baseIdempotency = intent.idempotencyKey ?? `exec-${intent.origin.toLowerCase()}-${crypto4.randomBytes(5).toString("hex")}`;
+    const baseIdempotency = intent.idempotencyKey ?? `exec-${intent.origin.toLowerCase()}-${crypto5.randomBytes(5).toString("hex")}`;
     const initialReq = {
       environment: intent.environment,
       accountId: intent.accountId,
@@ -4094,6 +5151,12 @@ var MarketFeedStore = class {
       DEMO: {},
       LIVE: {}
     };
+    this.synthFlowByEnv = {
+      PAPER: {},
+      DEMO: {},
+      LIVE: {}
+    };
+    this.lastTickAtByKey = /* @__PURE__ */ new Map();
     this.candlesByKey = /* @__PURE__ */ new Map();
   }
   isValidTickValues(bid, ask, timestamp, prev) {
@@ -4112,6 +5175,43 @@ var MarketFeedStore = class {
     }
     return true;
   }
+  updateSyntheticFlow(environment, quote, prev) {
+    const epic = quote.brokerEpic;
+    const key = `${environment}:${epic}`;
+    const nowMs = Date.now();
+    const prevTickMs = this.lastTickAtByKey.get(key) ?? nowMs - 1e3;
+    const dtSec = Math.max(0.05, (nowMs - prevTickMs) / 1e3);
+    this.lastTickAtByKey.set(key, nowMs);
+    const instantRate = Math.min(20, 1 / dtSec);
+    const existing = this.synthFlowByEnv[environment][epic];
+    const alpha = 0.22;
+    const tickArrivalIntensity = existing ? Number(((1 - alpha) * existing.tickArrivalIntensity + alpha * instantRate).toFixed(3)) : Number(instantRate.toFixed(3));
+    const curMid = (quote.bid + quote.ask) / 2;
+    const prevMid = prev ? (prev.bid + prev.ask) / 2 : curMid;
+    const midDelta = curMid - prevMid;
+    const halfSpread = Math.max(quote.spread * 0.5, curMid * 5e-5);
+    const normalizedImpulse = Math.max(-2, Math.min(2, midDelta / halfSpread));
+    const weightedImpulse = Number((normalizedImpulse * Math.max(0.5, tickArrivalIntensity * 0.4)).toFixed(4));
+    const decayedCvd = (existing?.synthCvd ?? 0) * 0.992;
+    const synthCvd = Number((decayedCvd + weightedImpulse).toFixed(4));
+    const spreadBps = curMid > 0 ? quote.spread / curMid * 1e4 : 0;
+    const spreadAdjustedStress = Number(
+      (spreadBps * (1 + tickArrivalIntensity * 0.12)).toFixed(3)
+    );
+    this.synthFlowByEnv[environment][epic] = {
+      tickArrivalIntensity,
+      synthCvd,
+      spreadAdjustedStress,
+      lastTickImpulse: weightedImpulse,
+      updatedAt: new Date(nowMs).toISOString()
+    };
+  }
+  getSyntheticFlow(environment, epic) {
+    return this.synthFlowByEnv[environment][epic];
+  }
+  getAllSyntheticFlow(environment) {
+    return { ...this.synthFlowByEnv[environment] };
+  }
   getQuote(environment, epic) {
     return this.quotesByEnv[environment][epic];
   }
@@ -4123,10 +5223,14 @@ var MarketFeedStore = class {
     if (quote.quality === "VALID" && !this.isValidTickValues(quote.bid, quote.ask, quote.timestamp, prev)) {
       return false;
     }
-    this.quotesByEnv[environment][quote.brokerEpic] = {
+    const nextQuote = {
       ...prev,
       ...quote
     };
+    this.quotesByEnv[environment][quote.brokerEpic] = nextQuote;
+    if (nextQuote.quality === "VALID") {
+      this.updateSyntheticFlow(environment, nextQuote, prev);
+    }
     return true;
   }
   applyStreamingTick(environment, instrumentId, tick) {
@@ -4155,7 +5259,46 @@ var MarketFeedStore = class {
       ingestedAt: nowIso
     };
     this.quotesByEnv[environment][tick.brokerEpic] = updated;
+    this.updateSyntheticFlow(environment, updated, prev);
     return updated;
+  }
+  healCandleGaps(candles, resolutionMs, maxBridgeBars = 4) {
+    if (candles.length < 2 || resolutionMs <= 0) return candles;
+    const sorted = [...candles].sort(
+      (a, b) => Date.parse(a.timestamp) - Date.parse(b.timestamp)
+    );
+    const healed = [];
+    for (let i = 0; i < sorted.length; i++) {
+      const cur = sorted[i];
+      healed.push(cur);
+      if (i < sorted.length - 1) {
+        const curMs = Date.parse(cur.timestamp);
+        const nextMs = Date.parse(sorted[i + 1].timestamp);
+        if (Number.isFinite(curMs) && Number.isFinite(nextMs)) {
+          const gapSteps = Math.floor((nextMs - curMs) / resolutionMs) - 1;
+          if (gapSteps >= 1 && gapSteps <= maxBridgeBars) {
+            for (let step = 1; step <= gapSteps; step++) {
+              healed.push({
+                timestamp: new Date(curMs + step * resolutionMs).toISOString(),
+                openBid: cur.closeBid,
+                highBid: cur.closeBid,
+                lowBid: cur.closeBid,
+                closeBid: cur.closeBid,
+                openAsk: cur.closeAsk,
+                highAsk: cur.closeAsk,
+                lowAsk: cur.closeAsk,
+                closeAsk: cur.closeAsk,
+                lastTradedVolume: 0,
+                volumeSemantics: cur.volumeSemantics,
+                source: cur.source,
+                gapFlag: true
+              });
+            }
+          }
+        }
+      }
+    }
+    return healed;
   }
   setCandles(environment, epic, resolution, candles) {
     const key = `${environment}:${epic}:${resolution}`;
@@ -4177,7 +5320,11 @@ var MarketFeedStore = class {
     for (const epic of Object.keys(map)) {
       const q = map[epic];
       if (!q) continue;
-      const age = now - new Date(q.ingestedAt).getTime();
+      const ingestedMs = Date.parse(q.ingestedAt);
+      const brokerMs = Date.parse(q.timestamp);
+      const ingestedAge = Number.isFinite(ingestedMs) ? now - ingestedMs : Infinity;
+      const brokerAge = Number.isFinite(brokerMs) ? now - brokerMs : Infinity;
+      const age = Math.max(ingestedAge, brokerAge);
       if (q.quality === "VALID" && age > maxAgeMs) {
         map[epic] = { ...q, quality: "STALE" };
       }
@@ -4185,6 +5332,7 @@ var MarketFeedStore = class {
   }
   clearEnvironment(environment) {
     this.quotesByEnv[environment] = {};
+    this.synthFlowByEnv[environment] = {};
     for (const k of this.candlesByKey.keys()) {
       if (k.startsWith(`${environment}:`)) {
         this.candlesByKey.delete(k);
@@ -4194,7 +5342,246 @@ var MarketFeedStore = class {
 };
 
 // server/paperAdapter.ts
-import crypto5 from "crypto";
+import crypto7 from "crypto";
+
+// server/performanceLedger.ts
+import crypto6 from "crypto";
+var CASHFLOW_TYPES = /* @__PURE__ */ new Set(["DEPOSIT", "WITHDRAWAL"]);
+function getDateKeyInTimezone(isoTimestamp, timeZone = "UTC") {
+  const parsedMs = Date.parse(isoTimestamp);
+  const date = Number.isFinite(parsedMs) ? new Date(parsedMs) : /* @__PURE__ */ new Date();
+  const tz = (timeZone || "UTC").trim() || "UTC";
+  try {
+    return new Intl.DateTimeFormat("en-CA", {
+      timeZone: tz,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit"
+    }).format(date);
+  } catch {
+    return date.toISOString().slice(0, 10);
+  }
+}
+function isExternalCashflowType(type) {
+  return CASHFLOW_TYPES.has(type);
+}
+function appendLedgerTransaction(state, input) {
+  if (!state.ledgerTransactions) {
+    state.ledgerTransactions = [];
+  }
+  const existing = state.ledgerTransactions.find((t) => t.externalRef === input.externalRef);
+  if (existing) {
+    return { inserted: false, record: existing };
+  }
+  const record = {
+    txId: `ltx-${crypto6.randomBytes(5).toString("hex")}`,
+    externalRef: input.externalRef,
+    environment: input.environment,
+    accountId: input.accountId,
+    brokerEpic: input.brokerEpic,
+    dealId: input.dealId,
+    positionId: input.positionId,
+    type: input.type,
+    size: input.size,
+    price: input.price,
+    grossAmount: Number((input.grossAmount || 0).toFixed(2)),
+    commission: Number(Math.max(0, input.commission || 0).toFixed(2)),
+    financing: Number((input.financing || 0).toFixed(2)),
+    netAmount: Number((input.netAmount || 0).toFixed(2)),
+    currency: input.currency || "USD",
+    executedAt: input.executedAt || (/* @__PURE__ */ new Date()).toISOString(),
+    source: input.source,
+    note: input.note
+  };
+  state.ledgerTransactions.unshift(record);
+  state.ledgerTransactions.sort(
+    (a, b) => (Date.parse(b.executedAt) || 0) - (Date.parse(a.executedAt) || 0)
+  );
+  if (state.ledgerTransactions.length > 1500) {
+    state.ledgerTransactions.length = 1500;
+  }
+  return { inserted: true, record };
+}
+function supersedeProvisionalDealLedger(state, environment, dealId) {
+  if (!state.ledgerTransactions || !dealId) return false;
+  const before = state.ledgerTransactions.length;
+  state.ledgerTransactions = state.ledgerTransactions.filter(
+    (t) => !(t.environment === environment && t.dealId === dealId && (t.externalRef.startsWith("oms-close-") || t.externalRef.startsWith("oms-pclose-")))
+  );
+  return state.ledgerTransactions.length !== before;
+}
+function computeLedgerTradingPnlInWindow(state, environment, accountId, options) {
+  const nowIso = options?.nowIso ?? (/* @__PURE__ */ new Date()).toISOString();
+  const tz = state.preferences?.timezone || "UTC";
+  const todayDateKey = getDateKeyInTimezone(nowIso, tz);
+  const nowMs = Date.parse(nowIso) || Date.now();
+  const weekCutoffMs = nowMs - 7 * 864e5;
+  const envAcc = state.accounts.find((a) => a.environment === environment);
+  const hasMultiSubs = (envAcc?.subAccounts?.length ?? 0) > 1;
+  const txs = (state.ledgerTransactions ?? []).filter(
+    (t) => t.environment === environment && !isExternalCashflowType(t.type) && (!hasMultiSubs || t.accountId === accountId)
+  );
+  if (txs.length === 0) {
+    return {
+      todayDateKey,
+      hasLedgerEntries: false,
+      todayTradingPnl: 0,
+      weeklyTradingPnl: 0
+    };
+  }
+  let todayTradingPnl = 0;
+  let weeklyTradingPnl = 0;
+  for (const tx of txs) {
+    if (getDateKeyInTimezone(tx.executedAt, tz) === todayDateKey) {
+      todayTradingPnl += tx.netAmount;
+    }
+    const txMs = Date.parse(tx.executedAt);
+    if (Number.isFinite(txMs) && txMs >= weekCutoffMs) {
+      weeklyTradingPnl += tx.netAmount;
+    }
+  }
+  return {
+    todayDateKey,
+    hasLedgerEntries: true,
+    todayTradingPnl: Number(todayTradingPnl.toFixed(2)),
+    weeklyTradingPnl: Number(weeklyTradingPnl.toFixed(2))
+  };
+}
+function computePortfolioPerformanceSummary(state, environment, nowIso = (/* @__PURE__ */ new Date()).toISOString()) {
+  const acc = state.accounts.find((a) => a.environment === environment);
+  const accountId = acc?.accountId ?? `${environment.toLowerCase()}-unconnected`;
+  const tz = state.preferences?.timezone || "UTC";
+  const todayDateKey = getDateKeyInTimezone(nowIso, tz);
+  const hasMultiSubs = (acc?.subAccounts?.length ?? 0) > 1;
+  const accountTxs = (state.ledgerTransactions ?? []).filter(
+    (t) => t.environment === environment && (!hasMultiSubs || t.accountId === accountId)
+  );
+  let realizedPnlToday = 0;
+  let realizedTradingPnlTotal = 0;
+  let grossTradingPnlTotal = 0;
+  let totalCommissions = 0;
+  let totalFinancing = 0;
+  let depositsTotal = 0;
+  let withdrawalsTotal = 0;
+  let closedTradeCount = 0;
+  let partialCloseCount = 0;
+  let winningClosedCount = 0;
+  for (const tx of accountTxs) {
+    totalCommissions += Math.max(0, tx.commission || 0);
+    if (tx.type === "DEPOSIT") {
+      depositsTotal += Math.abs(tx.netAmount);
+      continue;
+    }
+    if (tx.type === "WITHDRAWAL") {
+      withdrawalsTotal += Math.abs(tx.netAmount);
+      continue;
+    }
+    realizedTradingPnlTotal += tx.netAmount;
+    grossTradingPnlTotal += tx.grossAmount;
+    totalFinancing += tx.financing || 0;
+    if (getDateKeyInTimezone(tx.executedAt, tz) === todayDateKey) {
+      realizedPnlToday += tx.netAmount;
+    }
+    if (tx.type === "TRADE_CLOSE") {
+      closedTradeCount++;
+      if (tx.netAmount > 0) winningClosedCount++;
+    } else if (tx.type === "PARTIAL_CLOSE") {
+      partialCloseCount++;
+    }
+  }
+  if (closedTradeCount === 0) {
+    const legacyClosed = state.positions.filter(
+      (p) => p.environment === environment && p.status === "CLOSED" && (!hasMultiSubs || p.accountId === accountId)
+    );
+    closedTradeCount = legacyClosed.length;
+    winningClosedCount = legacyClosed.filter((p) => (p.realizedPnl ?? 0) > 0).length;
+  }
+  const netExternalCashflow = depositsTotal - withdrawalsTotal;
+  const currentBalance = acc?.balance ?? 0;
+  const unrealizedPnl = acc?.unrealizedPnl ?? 0;
+  const currentEquity = acc?.equity ?? currentBalance + unrealizedPnl;
+  const chronological = [...accountTxs].sort(
+    (a, b) => (Date.parse(a.executedAt) || 0) - (Date.parse(b.executedAt) || 0)
+  );
+  const impliedStartBalance = Number(
+    (currentBalance - realizedTradingPnlTotal - netExternalCashflow).toFixed(2)
+  );
+  let twrReturnPct = 0;
+  let modifiedDietzReturnPct = 0;
+  let startCapital = impliedStartBalance;
+  let startMs = chronological.length > 0 ? Date.parse(chronological[0].executedAt) || Date.parse(nowIso) - 864e5 : Date.parse(nowIso) - 864e5;
+  let eventsForReturn = chronological;
+  if (startCapital <= 0.01 && chronological.length > 0) {
+    const firstDepositIdx = chronological.findIndex((t) => t.type === "DEPOSIT");
+    if (firstDepositIdx >= 0) {
+      const preFundingNet = chronological.slice(0, firstDepositIdx).reduce((s, t) => s + t.netAmount, 0);
+      startCapital = Math.max(0, chronological[firstDepositIdx].netAmount + preFundingNet);
+      startMs = Date.parse(chronological[firstDepositIdx].executedAt) || startMs;
+      eventsForReturn = chronological.slice(firstDepositIdx + 1);
+    }
+  }
+  if (startCapital > 0) {
+    let runningBalance = startCapital;
+    let subPeriodStartCapital = startCapital;
+    let twrFactor = 1;
+    const endMs = Math.max(startMs + 1, Date.parse(nowIso) || Date.now());
+    const periodSpanMs = Math.max(1, endMs - startMs);
+    let weightedCashflowSum = 0;
+    let subsequentExternalCf = 0;
+    for (const tx of eventsForReturn) {
+      if (isExternalCashflowType(tx.type)) {
+        const preCfValue = runningBalance;
+        if (subPeriodStartCapital > 0) {
+          const subRet = (preCfValue - subPeriodStartCapital) / subPeriodStartCapital;
+          twrFactor *= Math.max(0, 1 + subRet);
+        }
+        runningBalance += tx.netAmount;
+        subPeriodStartCapital = Math.max(0, preCfValue + tx.netAmount);
+        const txMs = Math.min(endMs, Math.max(startMs, Date.parse(tx.executedAt) || endMs));
+        const weight = (endMs - txMs) / periodSpanMs;
+        weightedCashflowSum += weight * tx.netAmount;
+        subsequentExternalCf += tx.netAmount;
+      } else {
+        runningBalance += tx.netAmount;
+      }
+    }
+    const finalEquity = currentEquity > 0 || unrealizedPnl !== 0 ? currentEquity : runningBalance;
+    if (subPeriodStartCapital > 0) {
+      const finalRet = (finalEquity - subPeriodStartCapital) / subPeriodStartCapital;
+      twrFactor *= Math.max(0, 1 + finalRet);
+    }
+    twrReturnPct = Number(((twrFactor - 1) * 100).toFixed(2));
+    const dietzDenominator = startCapital + weightedCashflowSum;
+    const totalTradingGain = finalEquity - startCapital - subsequentExternalCf;
+    if (dietzDenominator > 0) {
+      modifiedDietzReturnPct = Number((totalTradingGain / dietzDenominator * 100).toFixed(2));
+    }
+  }
+  const effectiveTodayPnl = accountTxs.some((t) => !isExternalCashflowType(t.type)) ? Number(realizedPnlToday.toFixed(2)) : Number((acc?.realizedPnlToday ?? 0).toFixed(2));
+  return {
+    environment,
+    accountId,
+    timezone: tz,
+    todayDateKey,
+    realizedPnlToday: effectiveTodayPnl,
+    realizedTradingPnlTotal: Number(realizedTradingPnlTotal.toFixed(2)),
+    grossTradingPnlTotal: Number(grossTradingPnlTotal.toFixed(2)),
+    totalCommissions: Number(totalCommissions.toFixed(2)),
+    totalFinancing: Number(totalFinancing.toFixed(2)),
+    depositsTotal: Number(depositsTotal.toFixed(2)),
+    withdrawalsTotal: Number(withdrawalsTotal.toFixed(2)),
+    netExternalCashflow: Number(netExternalCashflow.toFixed(2)),
+    twrReturnPct,
+    modifiedDietzReturnPct,
+    unrealizedPnl: Number(unrealizedPnl.toFixed(2)),
+    closedTradeCount,
+    partialCloseCount,
+    winRatePct: closedTradeCount > 0 ? Number((winningClosedCount / closedTradeCount * 100).toFixed(1)) : 0,
+    dataCoverageNote: accountTxs.length > 0 ? `Computed from ${accountTxs.length} ledger event(s) in ${tz}; deposits & withdrawals excluded from trading P&L.` : `No ledger events recorded yet for ${environment}; returns exclude external cashflows once synced.`
+  };
+}
+
+// server/paperAdapter.ts
 var PaperExecutionAdapter = class {
   constructor(store2, marketFeed2) {
     this.store = store2;
@@ -4247,6 +5634,26 @@ var PaperExecutionAdapter = class {
       };
       this.store.state.accounts.unshift(acc);
     }
+    if (!acc.subAccounts || acc.subAccounts.length === 0) {
+      const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+      acc.subAccounts = [
+        {
+          accountId: acc.accountId,
+          accountName: acc.accountName,
+          currency: acc.currency,
+          balance: acc.balance,
+          deposit: acc.balance,
+          profitLoss: acc.unrealizedPnl,
+          available: acc.availableMargin,
+          preferred: true,
+          equity: acc.equity,
+          usedMargin: acc.usedMargin,
+          openPositionCount: 0,
+          workingOrderCount: 0,
+          lastReconciledAt: nowIso
+        }
+      ];
+    }
     if (accountId && acc.accountId !== accountId) {
       const sub = acc.subAccounts?.find((s) => s.accountId === accountId);
       if (!sub) {
@@ -4294,6 +5701,7 @@ var PaperExecutionAdapter = class {
         pos.currentAsk = q.ask;
       }
       const markPrice = pos.direction === "BUY" ? pos.currentBid : pos.currentAsk;
+      updatePositionExcursionTelemetry(pos, markPrice);
       const contractSize = inst?.spec.contractSize ?? 1;
       const fx = resolveQuoteToAccountRateStrict(
         inst?.quoteCurrency ?? acc.currency,
@@ -4306,9 +5714,17 @@ var PaperExecutionAdapter = class {
       unrealizedTotal += pos.unrealizedPnl;
       usedMarginTotal += Math.max(0, pos.marginUsed);
     }
-    const todayPrefix = (/* @__PURE__ */ new Date()).toISOString().slice(0, 10);
-    const realizedToday = this.store.state.positions.filter(
-      (p) => p.environment === "PAPER" && p.status === "CLOSED" && (p.closedAt ?? "").startsWith(todayPrefix)
+    const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+    const tz = this.store.state.preferences?.timezone || "UTC";
+    const todayDateKey = getDateKeyInTimezone(nowIso, tz);
+    const ledgerWin = computeLedgerTradingPnlInWindow(
+      this.store.state,
+      "PAPER",
+      acc.accountId,
+      { nowIso }
+    );
+    const realizedToday = ledgerWin.hasLedgerEntries ? ledgerWin.todayTradingPnl : this.store.state.positions.filter(
+      (p) => p.environment === "PAPER" && p.status === "CLOSED" && getDateKeyInTimezone(p.closedAt ?? nowIso, tz) === todayDateKey
     ).reduce((sum, p) => sum + (p.realizedPnl ?? 0), 0);
     acc.unrealizedPnl = Number(unrealizedTotal.toFixed(2));
     acc.realizedPnlToday = Number(realizedToday.toFixed(2));
@@ -4316,7 +5732,7 @@ var PaperExecutionAdapter = class {
     acc.usedMargin = Number(usedMarginTotal.toFixed(2));
     acc.availableMargin = Number(Math.max(0, acc.equity - acc.usedMargin).toFixed(2));
     acc.peakEquity = Math.max(acc.peakEquity, acc.equity);
-    acc.lastReconciledAt = (/* @__PURE__ */ new Date()).toISOString();
+    acc.lastReconciledAt = nowIso;
     if (acc.subAccounts && acc.subAccounts.length > 0) {
       const sub = acc.subAccounts[0];
       sub.balance = acc.balance;
@@ -4369,7 +5785,7 @@ var PaperExecutionAdapter = class {
     const acc = this.getPaperAccount(accountId);
     const inst = this.store.state.instruments.find((i) => i.brokerEpic === payload.epic);
     const quote = this.getPaperQuote(payload.epic);
-    const dealReference = `PAPER-REF-${crypto5.randomBytes(5).toString("hex").toUpperCase()}`;
+    const dealReference = `PAPER-REF-${crypto7.randomBytes(5).toString("hex").toUpperCase()}`;
     if (!quote || quote.bid <= 0 || quote.ask <= 0 || !Number.isFinite(quote.bid) || !Number.isFinite(quote.ask)) {
       this.confirmations.set(dealReference, {
         createdAtMs: Date.now(),
@@ -4384,7 +5800,7 @@ var PaperExecutionAdapter = class {
       });
       return { dealReference };
     }
-    const dealId = `PAPER-DEAL-${crypto5.randomBytes(5).toString("hex").toUpperCase()}`;
+    const dealId = `PAPER-DEAL-${crypto7.randomBytes(5).toString("hex").toUpperCase()}`;
     const nowIso = (/* @__PURE__ */ new Date()).toISOString();
     const quotes = this.marketFeed.getAllQuotes("PAPER");
     const fx = resolveQuoteToAccountRateStrict(
@@ -4430,8 +5846,11 @@ var PaperExecutionAdapter = class {
         });
         return { dealReference };
       }
+      const openCommission = Number(
+        (Math.max(0, inst?.spec.commissionPerLot ?? 0) * payload.size).toFixed(2)
+      );
       const pos = {
-        positionId: `pos-paper-${crypto5.randomBytes(4).toString("hex")}`,
+        positionId: `pos-paper-${crypto7.randomBytes(4).toString("hex")}`,
         dealId,
         environment: "PAPER",
         accountId: acc.accountId,
@@ -4440,7 +5859,9 @@ var PaperExecutionAdapter = class {
         brokerEpic: payload.epic,
         direction: payload.direction,
         size: payload.size,
+        initialSize: payload.size,
         entryPrice: fillPrice,
+        weightedAvgEntryPrice: fillPrice,
         currentBid: quote.bid,
         currentAsk: quote.ask,
         stopLoss: payload.stopLevel ?? null,
@@ -4449,6 +5870,10 @@ var PaperExecutionAdapter = class {
         leverageUsed: levInfo.effectiveLeverage,
         unrealizedPnl: 0,
         financingCost: 0,
+        commissionPaid: openCommission,
+        realizedPartialPnl: 0,
+        partialCloseCount: 0,
+        reconciliationStatus: "CONFIRMED",
         origin: "MANUAL",
         strategyId: null,
         openedAt: nowIso,
@@ -4456,6 +5881,28 @@ var PaperExecutionAdapter = class {
         status: "OPEN"
       };
       this.store.state.positions.unshift(pos);
+      if (openCommission > 0) {
+        acc.balance = Number((acc.balance - openCommission).toFixed(2));
+      }
+      appendLedgerTransaction(this.store.state, {
+        externalRef: `paper-open-${dealId}`,
+        environment: "PAPER",
+        accountId: acc.accountId,
+        brokerEpic: payload.epic,
+        dealId,
+        positionId: pos.positionId,
+        type: "TRADE_OPEN",
+        size: payload.size,
+        price: fillPrice,
+        grossAmount: 0,
+        commission: openCommission,
+        financing: 0,
+        netAmount: -openCommission,
+        currency: acc.currency,
+        executedAt: nowIso,
+        source: "PAPER_SIM",
+        note: `Opened ${payload.direction} ${payload.size} ${payload.epic} @ ${fillPrice}`
+      });
       this.recomputePaperAccountBalances();
       this.confirmations.set(dealReference, {
         createdAtMs: Date.now(),
@@ -4520,16 +5967,43 @@ var PaperExecutionAdapter = class {
     const rate = fx.rate ?? 1;
     const realized = (pos.direction === "BUY" ? (closePrice - pos.entryPrice) * pos.size * contractSize : (pos.entryPrice - closePrice) * pos.size * contractSize) * rate;
     const realizedRounded = Number(realized.toFixed(2));
+    const closeCommission = Number(
+      (Math.max(0, inst?.spec.commissionPerLot ?? 0) * pos.size).toFixed(2)
+    );
+    const remainingFinancing = Number((pos.financingCost ?? 0).toFixed(2));
+    const netFinalLeg = Number((realizedRounded - closeCommission - remainingFinancing).toFixed(2));
     const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+    const dealReference = `PAPER-CLOSE-${crypto7.randomBytes(4).toString("hex").toUpperCase()}`;
+    updatePositionExcursionTelemetry(pos, closePrice);
     pos.status = "CLOSED";
     pos.closePrice = closePrice;
-    pos.realizedPnl = realizedRounded;
+    pos.commissionPaid = Number(((pos.commissionPaid ?? 0) + closeCommission).toFixed(2));
+    pos.realizedPnl = Number(((pos.realizedPartialPnl ?? 0) + netFinalLeg).toFixed(2));
     pos.unrealizedPnl = 0;
+    pos.reconciliationStatus = "CONFIRMED";
     pos.closedAt = nowIso;
     pos.lastReconciledAt = nowIso;
-    acc.balance = Number((acc.balance + realizedRounded).toFixed(2));
+    acc.balance = Number((acc.balance + netFinalLeg).toFixed(2));
+    appendLedgerTransaction(this.store.state, {
+      externalRef: `paper-close-${dealReference}`,
+      environment: "PAPER",
+      accountId: acc.accountId,
+      brokerEpic: pos.brokerEpic,
+      dealId,
+      positionId: pos.positionId,
+      type: "TRADE_CLOSE",
+      size: pos.size,
+      price: closePrice,
+      grossAmount: realizedRounded,
+      commission: closeCommission,
+      financing: -remainingFinancing,
+      netAmount: netFinalLeg,
+      currency: acc.currency,
+      executedAt: nowIso,
+      source: "PAPER_SIM",
+      note: `Closed ${pos.direction} ${pos.size} ${pos.brokerEpic} @ ${closePrice}`
+    });
     this.recomputePaperAccountBalances();
-    const dealReference = `PAPER-CLOSE-${crypto5.randomBytes(4).toString("hex").toUpperCase()}`;
     this.confirmations.set(dealReference, {
       createdAtMs: Date.now(),
       confirm: {
@@ -4577,14 +6051,46 @@ var PaperExecutionAdapter = class {
     const realizedPart = (pos.direction === "BUY" ? (closePrice - pos.entryPrice) * closeSize * contractSize : (pos.entryPrice - closePrice) * closeSize * contractSize) * rate;
     const realizedRounded = Number(realizedPart.toFixed(2));
     const oldSize = pos.size;
+    const closeRatio = Math.min(1, closeSize / Math.max(oldSize, 1e-8));
     const remainingRatio = remainder / Math.max(oldSize, 1e-8);
+    const closeCommission = Number(
+      (Math.max(0, inst?.spec.commissionPerLot ?? 0) * closeSize).toFixed(2)
+    );
+    const propFinancing = Number(((pos.financingCost ?? 0) * closeRatio).toFixed(2));
+    const netPartialLeg = Number((realizedRounded - closeCommission - propFinancing).toFixed(2));
     const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+    const dealReference = `PAPER-PCLOSE-${crypto7.randomBytes(4).toString("hex").toUpperCase()}`;
+    updatePositionExcursionTelemetry(pos, closePrice);
     pos.size = remainder;
     pos.marginUsed = Number((pos.marginUsed * remainingRatio).toFixed(2));
+    pos.financingCost = Number(Math.max(0, (pos.financingCost ?? 0) - propFinancing).toFixed(2));
+    pos.commissionPaid = Number(((pos.commissionPaid ?? 0) + closeCommission).toFixed(2));
+    pos.realizedPartialPnl = Number(((pos.realizedPartialPnl ?? 0) + netPartialLeg).toFixed(2));
+    pos.partialCloseCount = (pos.partialCloseCount ?? 0) + 1;
+    pos.lastPartialCloseAt = nowIso;
+    pos.reconciliationStatus = "CONFIRMED";
     pos.lastReconciledAt = nowIso;
-    acc.balance = Number((acc.balance + realizedRounded).toFixed(2));
+    acc.balance = Number((acc.balance + netPartialLeg).toFixed(2));
+    appendLedgerTransaction(this.store.state, {
+      externalRef: `paper-pclose-${dealReference}`,
+      environment: "PAPER",
+      accountId: acc.accountId,
+      brokerEpic: pos.brokerEpic,
+      dealId,
+      positionId: pos.positionId,
+      type: "PARTIAL_CLOSE",
+      size: closeSize,
+      price: closePrice,
+      grossAmount: realizedRounded,
+      commission: closeCommission,
+      financing: -propFinancing,
+      netAmount: netPartialLeg,
+      currency: acc.currency,
+      executedAt: nowIso,
+      source: "PAPER_SIM",
+      note: `Partial close ${closeSize} ${pos.brokerEpic} @ ${closePrice} (remaining ${remainder})`
+    });
     this.recomputePaperAccountBalances();
-    const dealReference = `PAPER-PCLOSE-${crypto5.randomBytes(4).toString("hex").toUpperCase()}`;
     this.confirmations.set(dealReference, {
       createdAtMs: Date.now(),
       confirm: {
@@ -4678,9 +6184,9 @@ var PaperExecutionAdapter = class {
         (triggerSidePrice * wo.size * (inst?.spec.contractSize ?? 1) * rate * lev.effectiveMarginFactor).toFixed(2)
       );
       if (marginUsed > acc.availableMargin) continue;
-      const dealId = wo.dealId ?? `PAPER-DEAL-${crypto5.randomBytes(4).toString("hex").toUpperCase()}`;
+      const dealId = wo.dealId ?? `PAPER-DEAL-${crypto7.randomBytes(4).toString("hex").toUpperCase()}`;
       this.store.state.positions.unshift({
-        positionId: `pos-paper-${crypto5.randomBytes(4).toString("hex")}`,
+        positionId: `pos-paper-${crypto7.randomBytes(4).toString("hex")}`,
         dealId,
         environment: "PAPER",
         accountId: acc.accountId,
@@ -4719,6 +6225,73 @@ var PaperExecutionAdapter = class {
     }
     return changed;
   }
+  recordFinancingCharge(dealId, amount, note) {
+    const acc = this.getPaperAccount();
+    const pos = this.store.state.positions.find(
+      (p) => p.environment === "PAPER" && p.dealId === dealId && p.status === "OPEN"
+    );
+    if (!pos || !Number.isFinite(amount) || amount === 0) return;
+    const fee = Number(amount.toFixed(2));
+    const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+    pos.financingCost = Number(((pos.financingCost ?? 0) + Math.abs(fee)).toFixed(2));
+    acc.balance = Number((acc.balance - Math.abs(fee)).toFixed(2));
+    appendLedgerTransaction(this.store.state, {
+      externalRef: `paper-fin-${dealId}-${Date.now()}-${crypto7.randomBytes(2).toString("hex")}`,
+      environment: "PAPER",
+      accountId: acc.accountId,
+      brokerEpic: pos.brokerEpic,
+      dealId,
+      positionId: pos.positionId,
+      type: "FINANCING",
+      grossAmount: 0,
+      commission: 0,
+      financing: -Math.abs(fee),
+      netAmount: -Math.abs(fee),
+      currency: acc.currency,
+      executedAt: nowIso,
+      source: "PAPER_SIM",
+      note: note ?? `Overnight swap/financing for ${pos.brokerEpic}`
+    });
+    this.recomputePaperAccountBalances();
+    this.store.save();
+  }
+  applyCashflow(type, amount, note, executedAt = (/* @__PURE__ */ new Date()).toISOString()) {
+    if (!Number.isFinite(amount) || amount <= 0) {
+      throw new Error("Cashflow amount must be greater than 0");
+    }
+    const cleanAmount = Number(amount.toFixed(2));
+    const acc = this.getPaperAccount();
+    this.recomputePaperAccountBalances();
+    if (type === "WITHDRAWAL" && cleanAmount > acc.availableMargin) {
+      throw new Error(
+        `Insufficient available paper margin: withdrawal $${cleanAmount.toFixed(
+          2
+        )} exceeds available $${acc.availableMargin.toFixed(2)}`
+      );
+    }
+    const signed = type === "DEPOSIT" ? cleanAmount : -cleanAmount;
+    acc.balance = Number((acc.balance + signed).toFixed(2));
+    if (acc.subAccounts && acc.subAccounts[0]) {
+      acc.subAccounts[0].deposit = Number(((acc.subAccounts[0].deposit ?? 0) + signed).toFixed(2));
+    }
+    const { record } = appendLedgerTransaction(this.store.state, {
+      externalRef: `paper-cf-${type.toLowerCase()}-${Date.now()}-${crypto7.randomBytes(3).toString("hex")}`,
+      environment: "PAPER",
+      accountId: acc.accountId,
+      type,
+      grossAmount: signed,
+      commission: 0,
+      financing: 0,
+      netAmount: signed,
+      currency: acc.currency,
+      executedAt,
+      source: "OWNER_CASHFLOW",
+      note: note?.trim() || `${type === "DEPOSIT" ? "Simulated deposit" : "Simulated withdrawal"} $${cleanAmount.toFixed(2)}`
+    });
+    this.recomputePaperAccountBalances();
+    this.store.save();
+    return { account: acc, record };
+  }
   resetPaperAccount(balance = 1e5) {
     const acc = this.getPaperAccount();
     const nowIso = (/* @__PURE__ */ new Date()).toISOString();
@@ -4728,6 +6301,11 @@ var PaperExecutionAdapter = class {
     this.store.state.orders = this.store.state.orders.filter(
       (o) => o.environment !== "PAPER"
     );
+    if (this.store.state.ledgerTransactions) {
+      this.store.state.ledgerTransactions = this.store.state.ledgerTransactions.filter(
+        (t) => t.environment !== "PAPER"
+      );
+    }
     acc.balance = balance;
     acc.equity = balance;
     acc.availableMargin = balance;
@@ -4756,7 +6334,7 @@ var PaperExecutionAdapter = class {
 };
 
 // server/positionManager.ts
-import crypto6 from "crypto";
+import crypto8 from "crypto";
 function computeRecentAtr(candles, period = 14) {
   if (!candles || candles.length < 2) return 0;
   const sorted = [...candles].sort(
@@ -4785,6 +6363,12 @@ function computeBaselineAtr(candles, period = 14) {
   const earlier = sorted.slice(Math.max(0, sorted.length - period * 3), sorted.length - period);
   return computeRecentAtr(earlier, period);
 }
+var EXIT_ACTIONS = /* @__PURE__ */ new Set([
+  "EARLY_EXIT",
+  "STRUCTURAL_EXIT",
+  "OPPORTUNITY_ROTATION",
+  "EMERGENCY_EXIT"
+]);
 var PositionSupervisionEngine = class {
   constructor(store2, marketFeed2, riskEngine, _deprecatedAuthService) {
     this.store = store2;
@@ -4830,6 +6414,13 @@ var PositionSupervisionEngine = class {
       return;
     }
     this.lastEventDedupeMs.set(dedupeKey, now);
+    if (ev.executed) {
+      appendDossierSupervisionEvent(this.store.state, {
+        positionId: ev.positionId,
+        action: ev.action,
+        detail: `${ev.rationale} (R=${ev.currentRMultiple})`
+      });
+    }
     if (!this.store.state.positionSupervisionEvents) {
       this.store.state.positionSupervisionEvents = [];
     }
@@ -4844,6 +6435,48 @@ var PositionSupervisionEngine = class {
     const fallbackRes = resolution === "MINUTE_15" ? "HOUR" : "MINUTE_15";
     return this.marketFeed.getCandles(environment, brokerEpic, fallbackRes, 3e5) ?? (environment === "PAPER" ? this.marketFeed.getCandles("DEMO", brokerEpic, fallbackRes, 3e5) : null);
   }
+  getHigherTfCandlesForPosition(environment, brokerEpic, baseResolution) {
+    const higherMap = {
+      MINUTE: "MINUTE_15",
+      MINUTE_5: "MINUTE_15",
+      MINUTE_15: "HOUR",
+      HOUR: "HOUR_4",
+      HOUR_4: "DAY"
+    };
+    const htfRes = higherMap[baseResolution];
+    if (!htfRes) return void 0;
+    const candles = this.marketFeed.getCandles(environment, brokerEpic, htfRes, 3e5) ?? (environment === "PAPER" ? this.marketFeed.getCandles("DEMO", brokerEpic, htfRes, 3e5) : null);
+    return candles && candles.length > 0 ? candles : void 0;
+  }
+  resolveAccountForPosition(pos) {
+    const envAccount = this.store.state.accounts.find((a) => a.environment === pos.environment);
+    const matchingSub = envAccount?.subAccounts?.find((sa) => sa.accountId === pos.accountId);
+    if (envAccount && envAccount.accountId === pos.accountId) return envAccount;
+    if (envAccount && matchingSub) {
+      return {
+        ...envAccount,
+        accountId: matchingSub.accountId,
+        accountName: matchingSub.accountName,
+        currency: matchingSub.currency,
+        balance: matchingSub.balance,
+        equity: matchingSub.equity ?? Number((matchingSub.balance + matchingSub.profitLoss).toFixed(2)),
+        availableMargin: matchingSub.available,
+        usedMargin: matchingSub.usedMargin ?? Math.max(
+          0,
+          Number(
+            (matchingSub.balance + matchingSub.profitLoss - matchingSub.available).toFixed(2)
+          )
+        )
+      };
+    }
+    return envAccount;
+  }
+  resolveMarginContext(pos) {
+    const acc = this.resolveAccountForPosition(pos);
+    const marginLevelPct = acc && acc.usedMargin > 0 && acc.equity > 0 ? acc.equity / acc.usedMargin * 100 : null;
+    const marginWarningThresholdPct = this.store.state.leverageMargin?.marginCallWarningPct ?? 120;
+    return { marginLevelPct, marginWarningThresholdPct };
+  }
   findBestCompetingAlternative(environment, excludeEpics) {
     const state = this.store.state;
     const cfg = state.atieConfig;
@@ -4851,19 +6484,21 @@ var PositionSupervisionEngine = class {
     const account = state.accounts.find((a) => a.environment === environment);
     const resolution = cfg?.resolution ?? "MINUTE_15";
     const allQuotes = this.marketFeed.getAllQuotes(environment);
+    const openPositions = state.positions.filter(
+      (p) => p.environment === environment && p.status === "OPEN"
+    );
+    const openAssetClasses = new Set(
+      openPositions.map((p) => state.instruments.find((i) => i.brokerEpic === p.brokerEpic)?.assetClass).filter(Boolean)
+    );
+    const allowedUniverse = cfg?.automatedEpicsByEnv?.[environment] ?? [];
     const candidateEpics = Array.from(
-      /* @__PURE__ */ new Set([
-        ...cfg?.monitoredEpics ?? [],
-        ...state.instruments.filter((i) => i.inWatchlist).map((i) => i.brokerEpic),
-        "GOLD",
-        "BTCUSD",
-        "EURUSD",
-        "US500",
-        "OIL_CRUDE"
-      ])
+      new Set(allowedUniverse.map((ep) => String(ep).trim().toUpperCase()).filter(Boolean))
     ).filter((ep) => !excludeEpics.has(ep));
+    if (candidateEpics.length === 0) {
+      return null;
+    }
     let best = null;
-    for (const epic of candidateEpics.slice(0, 8)) {
+    for (const epic of candidateEpics) {
       const inst = state.instruments.find((i) => i.brokerEpic === epic);
       const quote = this.marketFeed.getQuote(environment, epic);
       if (!inst || !quote || quote.quality !== "VALID" || inst.marketStatus !== "TRADEABLE") {
@@ -4882,10 +6517,20 @@ var PositionSupervisionEngine = class {
         account
       });
       if (analysis.verdict === "ACTIONABLE_PROPOSAL" && analysis.proposal && analysis.proposal.expectedValueNetCostR > 0) {
-        if (!best || analysis.proposal.expectedValueNetCostR > best.expectedValueR) {
+        const estMargin = analysis.proposal.suggestedSize * analysis.proposal.entryPrice * (inst.spec.contractSize || 1) / Math.max(1, inst.spec.leverageMax || 20);
+        const feasibleAfterCosts = analysis.proposal.suggestedSize >= inst.spec.minDealSize && (!account || account.availableMargin >= estMargin);
+        const correlationPenaltyR = openAssetClasses.has(inst.assetClass) ? 0.08 : 0;
+        const netExpectedValueAfterSwitchR = Number(
+          Math.max(0, analysis.proposal.expectedValueNetCostR - correlationPenaltyR).toFixed(3)
+        );
+        if (!feasibleAfterCosts) continue;
+        if (!best || netExpectedValueAfterSwitchR > (best.netExpectedValueAfterSwitchR ?? best.expectedValueR)) {
           best = {
             epic,
-            expectedValueR: analysis.proposal.expectedValueNetCostR
+            expectedValueR: analysis.proposal.expectedValueNetCostR,
+            netExpectedValueAfterSwitchR,
+            feasibleAfterCosts,
+            correlationPenaltyR
           };
         }
       }
@@ -4963,6 +6608,9 @@ var PositionSupervisionEngine = class {
     const pos = this.store.state.positions.find((p) => p.positionId === positionId);
     if (!pos) throw new Error("Position not found");
     if (pos.status !== "OPEN") throw new Error("Position is already closed");
+    if (pos.reconciliationStatus === "RECONCILIATION_REQUIRED" || pos.reconciliationStatus === "CLOSE_PENDING") {
+      throw new Error(`Position ${pos.dealId} is already awaiting broker close reconciliation`);
+    }
     const inst = this.store.state.instruments.find(
       (i) => i.instrumentId === pos.instrumentId || i.brokerEpic === pos.brokerEpic
     );
@@ -4970,6 +6618,8 @@ var PositionSupervisionEngine = class {
     const resolution = this.store.state.strategies.find((s) => s.strategyId === pos.strategyId)?.resolution ?? this.store.state.atieConfig?.resolution ?? "MINUTE_15";
     const quote = this.marketFeed.getQuote(pos.environment, pos.brokerEpic);
     const candles = this.getCandlesForPosition(pos.environment, pos.brokerEpic, resolution) ?? [];
+    const higherTfCandles = this.getHigherTfCandlesForPosition(pos.environment, pos.brokerEpic, resolution);
+    const { marginLevelPct, marginWarningThresholdPct } = this.resolveMarginContext(pos);
     const openEpics = new Set(
       this.store.state.positions.filter((p) => p.environment === pos.environment && p.status === "OPEN").map((p) => p.brokerEpic)
     );
@@ -4979,10 +6629,13 @@ var PositionSupervisionEngine = class {
       instrument: inst,
       quote,
       candles,
+      higherTfCandles,
       bestAlternative: bestAlt,
-      partialAlreadyTaken: false
+      partialAlreadyTaken: false,
+      marginLevelPct,
+      marginWarningThresholdPct
     }) : {
-      decisionId: `atd-${crypto6.randomBytes(4).toString("hex")}`,
+      decisionId: `atd-${crypto8.randomBytes(4).toString("hex")}`,
       positionId: pos.positionId,
       dealId: pos.dealId,
       environment: pos.environment,
@@ -4993,8 +6646,20 @@ var PositionSupervisionEngine = class {
       executed: false,
       probTargetHit: 0.5,
       probStopHit: 0.35,
+      estimateBasis: "HEURISTIC_ESTIMATE",
+      calibrationNote: "P(TP)/P(SL) and EV_hold are uncalibrated heuristic microstructure estimates, not empirically calibrated probabilities.",
       unrealizedR: 0,
+      mfeR: pos.mfeR ?? 0,
+      maeR: pos.maeR ?? 0,
+      remainingTargetR: 1.5,
+      downsideRiskR: 1,
+      remainingCostR: 0.05,
+      realizedPartialPnl: pos.realizedPartialPnl ?? 0,
+      marginUsed: pos.marginUsed,
       holdingBars: 1,
+      timeInPositionMinutes: 1,
+      spreadToAtrPct: 0,
+      higherTfTrend: "UNAVAILABLE",
       expectedValueHoldR: 0,
       bestAlternativeEpic: bestAlt?.epic ?? null,
       bestAlternativeEvR: bestAlt?.expectedValueR ?? 0,
@@ -5007,17 +6672,43 @@ var PositionSupervisionEngine = class {
       evaluatedAt: (/* @__PURE__ */ new Date()).toISOString()
     };
     let updatedPos = pos;
-    if (requestedAction === "TRAIL_STOP") {
-      const targetSl = decision.suggestedStopLevel;
-      if (targetSl === null) {
-        throw new Error("No tighter ATR trailing stop improvement is available right now");
+    let executed = false;
+    let noteSuffix = ` \xB7 Executed (${requestedAction})`;
+    if (requestedAction === "TRAIL_STOP" || requestedAction === "PROTECT_PROFIT") {
+      let targetSl = decision.suggestedStopLevel;
+      if (targetSl === null || targetSl === pos.stopLoss) {
+        const markPrice = pos.direction === "BUY" ? quote?.bid ?? pos.currentBid : quote?.ask ?? pos.currentAsk;
+        const spread = quote?.spread ?? Math.max(0, pos.currentAsk - pos.currentBid);
+        const riskUnit = pos.stopLoss !== null ? Math.abs(pos.entryPrice - pos.stopLoss) : Math.max(spread * 3, pos.entryPrice * 5e-3);
+        const unrealizedR = riskUnit > 0 ? (pos.direction === "BUY" ? markPrice - pos.entryPrice : pos.entryPrice - markPrice) / riskUnit : 0;
+        const protectCalc = computeProfitProtectStop({
+          direction: pos.direction,
+          entryPrice: pos.entryPrice,
+          markPrice,
+          spread,
+          unrealizedR,
+          riskUnit,
+          currentStopLoss: pos.stopLoss,
+          tickSize: inst.spec.tickSize,
+          minStopDistancePct: inst.spec.minStopDistancePct
+        });
+        if (protectCalc.tightened && protectCalc.suggestedStop !== null) {
+          targetSl = protectCalc.suggestedStop;
+        }
+      }
+      if (targetSl === null || targetSl === pos.stopLoss) {
+        throw new Error(
+          requestedAction === "PROTECT_PROFIT" ? "Position is not yet sufficiently in profit to tighten stop-loss safely" : "No tighter ATR trailing stop improvement is available right now"
+        );
       }
       updatedPos = await this.riskEngine.amendPosition(
         pos.positionId,
         targetSl,
         pos.takeProfit,
-        actor
+        actor,
+        { preventLoosening: true }
       );
+      executed = true;
     } else if (requestedAction === "PARTIAL_CLOSE") {
       const fraction = decision.suggestedCloseFraction > 0 && decision.suggestedCloseFraction < 1 ? decision.suggestedCloseFraction : 0.5;
       const res = await this.riskEngine.partialClosePosition(
@@ -5028,17 +6719,39 @@ var PositionSupervisionEngine = class {
       updatedPos = res.position;
       this.lastPartialCloseAtMs.set(pos.positionId, Date.now());
       if (!res.closedFull && decision.suggestedStopLevel !== null && decision.suggestedStopLevel !== updatedPos.stopLoss) {
-        await this.riskEngine.amendPosition(pos.positionId, decision.suggestedStopLevel, updatedPos.takeProfit, actor).catch(() => {
-        });
+        updatedPos = await this.riskEngine.amendPosition(
+          pos.positionId,
+          decision.suggestedStopLevel,
+          updatedPos.takeProfit,
+          actor,
+          { preventLoosening: true }
+        ).catch(() => updatedPos);
+      }
+      executed = res.position.reconciliationStatus !== "RECONCILIATION_REQUIRED";
+      if (!executed) {
+        noteSuffix = " \xB7 Partial close dispatched; awaiting broker confirmation reconciliation";
       }
     } else {
       updatedPos = await this.riskEngine.closePosition(pos.positionId, actor);
+      executed = updatedPos.status === "CLOSED";
+      if (!executed) {
+        noteSuffix = " \xB7 Close dispatched; awaiting broker confirmation reconciliation";
+      }
+    }
+    if (executed) {
+      updatedPos.lastManagedAt = decision.evaluatedAt;
+      updatedPos.lastManagementAction = requestedAction;
+      appendDossierSupervisionEvent(this.store.state, {
+        positionId: updatedPos.positionId,
+        action: requestedAction,
+        detail: `${decision.rationale}${noteSuffix}`
+      });
     }
     const executedDecision = {
       ...decision,
       action: requestedAction,
-      executed: true,
-      rationale: `${decision.rationale} \xB7 Executed (${requestedAction})`
+      executed,
+      rationale: `${decision.rationale}${noteSuffix}`
     };
     this.upsertActiveDecision(executedDecision);
     this.store.save();
@@ -5067,6 +6780,12 @@ var PositionSupervisionEngine = class {
       const resolution = state.strategies.find((s) => s.strategyId === pos.strategyId)?.resolution ?? state.atieConfig?.resolution ?? "MINUTE_15";
       const candles = this.getCandlesForPosition(pos.environment, pos.brokerEpic, resolution);
       if (!candles || candles.length < 20) return null;
+      const higherTfCandles = this.getHigherTfCandlesForPosition(
+        pos.environment,
+        pos.brokerEpic,
+        resolution
+      );
+      const { marginLevelPct, marginWarningThresholdPct } = this.resolveMarginContext(pos);
       const lastPartialMs = this.lastPartialCloseAtMs.get(pos.positionId) ?? 0;
       const partialCooldownActive = Date.now() - lastPartialMs < 10 * 6e4;
       const decision = evaluateActivePositionDecision({
@@ -5074,34 +6793,39 @@ var PositionSupervisionEngine = class {
         instrument: inst,
         quote,
         candles,
+        higherTfCandles,
         bestAlternative: bestAlt,
-        partialAlreadyTaken: partialCooldownActive
+        partialAlreadyTaken: partialCooldownActive,
+        marginLevelPct,
+        marginWarningThresholdPct
       });
-      const canAutoExecute = activeMgmtOn && cfg.autoAdjustProtection && quote?.quality === "VALID" && inst.marketStatus === "TRADEABLE";
+      const pendingReconciliation = pos.reconciliationStatus === "RECONCILIATION_REQUIRED" || pos.reconciliationStatus === "CLOSE_PENDING" || pos.reconciliationStatus === "PARTIAL_CLOSE_PENDING";
+      const canAutoExecute = !pendingReconciliation && activeMgmtOn && cfg.autoAdjustProtection && quote?.quality === "VALID" && inst.marketStatus === "TRADEABLE";
       let executed = false;
       if (canAutoExecute && decision.action !== "HOLD") {
         try {
-          if (decision.action === "TRAIL_STOP" && decision.suggestedStopLevel !== null) {
+          if ((decision.action === "TRAIL_STOP" || decision.action === "PROTECT_PROFIT") && decision.suggestedStopLevel !== null) {
             await this.riskEngine.amendPosition(
               pos.positionId,
               decision.suggestedStopLevel,
               pos.takeProfit,
-              "ATHEER Active AI Manager"
+              "ATHEER Active AI Manager",
+              { preventLoosening: true }
             );
             executed = true;
             this.pushEvent({
-              eventId: `sup-${crypto6.randomBytes(4).toString("hex")}`,
+              eventId: `sup-${crypto8.randomBytes(4).toString("hex")}`,
               timestamp: decision.evaluatedAt,
               environment: pos.environment,
               positionId: pos.positionId,
               dealId: pos.dealId,
               brokerEpic: pos.brokerEpic,
-              action: "TRAIL_STOP_LOSS",
+              action: decision.action === "PROTECT_PROFIT" ? "PROTECT_PROFIT" : "TRAIL_STOP_LOSS",
               executed: true,
               previousStopLoss: pos.stopLoss,
               newStopLoss: decision.suggestedStopLevel,
               currentRMultiple: decision.unrealizedR,
-              spreadToAtrPct: 0,
+              spreadToAtrPct: decision.spreadToAtrPct ?? 0,
               volatilityRatio: 1,
               rationale: decision.rationale
             });
@@ -5111,58 +6835,73 @@ var PositionSupervisionEngine = class {
               { closeFraction: decision.suggestedCloseFraction, allowFullFallback: false },
               "ATHEER Active AI Manager"
             );
-            executed = true;
-            this.lastPartialCloseAtMs.set(pos.positionId, Date.now());
-            if (!partialRes.closedFull && decision.suggestedStopLevel !== null) {
+            executed = partialRes.position.reconciliationStatus !== "RECONCILIATION_REQUIRED";
+            if (executed) {
+              this.lastPartialCloseAtMs.set(pos.positionId, Date.now());
+            }
+            if (!partialRes.closedFull && executed && decision.suggestedStopLevel !== null) {
               await this.riskEngine.amendPosition(
                 pos.positionId,
                 decision.suggestedStopLevel,
                 partialRes.position.takeProfit,
-                "ATHEER Active AI Manager"
+                "ATHEER Active AI Manager",
+                { preventLoosening: true }
               ).catch(() => {
               });
             }
             this.pushEvent({
-              eventId: `sup-${crypto6.randomBytes(4).toString("hex")}`,
+              eventId: `sup-${crypto8.randomBytes(4).toString("hex")}`,
               timestamp: decision.evaluatedAt,
               environment: pos.environment,
               positionId: pos.positionId,
               dealId: pos.dealId,
               brokerEpic: pos.brokerEpic,
               action: "PARTIAL_CLOSE",
-              executed: true,
+              executed,
               previousStopLoss: pos.stopLoss,
               newStopLoss: decision.suggestedStopLevel,
               currentRMultiple: decision.unrealizedR,
-              spreadToAtrPct: 0,
+              spreadToAtrPct: decision.spreadToAtrPct ?? 0,
               volatilityRatio: 1,
               rationale: decision.rationale
             });
-          } else if (decision.action === "TAKE_PROFIT_NOW" || decision.action === "EXIT_FLAT") {
-            await this.riskEngine.closePosition(
+          } else if (EXIT_ACTIONS.has(decision.action)) {
+            const closedPos = await this.riskEngine.closePosition(
               pos.positionId,
               "ATHEER Active AI Manager"
             );
-            executed = true;
+            executed = closedPos.status === "CLOSED";
+            if (!executed) {
+              decision.rationale += " (Awaiting broker close confirmation reconciliation)";
+            }
             this.pushEvent({
-              eventId: `sup-${crypto6.randomBytes(4).toString("hex")}`,
+              eventId: `sup-${crypto8.randomBytes(4).toString("hex")}`,
               timestamp: decision.evaluatedAt,
               environment: pos.environment,
               positionId: pos.positionId,
               dealId: pos.dealId,
               brokerEpic: pos.brokerEpic,
               action: decision.action,
-              executed: true,
+              executed,
               previousStopLoss: pos.stopLoss,
               newStopLoss: pos.stopLoss,
               currentRMultiple: decision.unrealizedR,
-              spreadToAtrPct: 0,
+              spreadToAtrPct: decision.spreadToAtrPct ?? 0,
               volatilityRatio: 1,
               rationale: decision.rationale
             });
           }
         } catch (err) {
           decision.rationale += ` (Execution deferred: ${err instanceof Error ? err.message : "unavailable"})`;
+        }
+      } else if (pendingReconciliation) {
+        decision.rationale = `Awaiting broker reconciliation (${pos.reconciliationStatus}); duplicate automated orders paused. ${decision.rationale}`;
+      }
+      if (executed) {
+        const livePos = this.store.state.positions.find((p) => p.positionId === pos.positionId);
+        if (livePos) {
+          livePos.lastManagedAt = decision.evaluatedAt;
+          livePos.lastManagementAction = decision.action;
         }
       }
       decision.executed = executed;
@@ -5181,22 +6920,16 @@ var PositionSupervisionEngine = class {
       const nowIso = (/* @__PURE__ */ new Date()).toISOString();
       const inst = state.instruments.find((i) => i.brokerEpic === pos.brokerEpic);
       const quote = this.marketFeed.getQuote(pos.environment, pos.brokerEpic);
-      const envAccount = state.accounts.find((a) => a.environment === pos.environment);
-      const matchingSub = envAccount?.subAccounts?.find((sa) => sa.accountId === pos.accountId);
-      const account = envAccount && envAccount.accountId === pos.accountId ? envAccount : envAccount && matchingSub ? {
-        ...envAccount,
-        accountId: matchingSub.accountId,
-        accountName: matchingSub.accountName,
-        currency: matchingSub.currency,
-        balance: matchingSub.balance,
-        equity: matchingSub.equity ?? Number((matchingSub.balance + matchingSub.profitLoss).toFixed(2)),
-        availableMargin: matchingSub.available,
-        usedMargin: matchingSub.usedMargin ?? Math.max(0, Number((matchingSub.balance + matchingSub.profitLoss - matchingSub.available).toFixed(2)))
-      } : envAccount;
+      const account = this.resolveAccountForPosition(pos);
       const policy = state.riskPolicy[pos.environment];
       const markPrice = pos.direction === "BUY" ? quote?.bid ?? pos.currentBid : quote?.ask ?? pos.currentAsk;
       const resolution = state.strategies.find((s) => s.strategyId === pos.strategyId)?.resolution ?? "MINUTE_15";
       const candles = this.getCandlesForPosition(pos.environment, pos.brokerEpic, resolution);
+      const higherTfCandles = this.getHigherTfCandlesForPosition(
+        pos.environment,
+        pos.brokerEpic,
+        resolution
+      );
       const recentAtr = computeRecentAtr(candles, 14);
       const baselineAtr = computeBaselineAtr(candles, 14);
       const volatilityRatio = baselineAtr > 0 ? Number((recentAtr / baselineAtr).toFixed(2)) : 1;
@@ -5206,10 +6939,34 @@ var PositionSupervisionEngine = class {
       const stopRiskDist = pos.stopLoss !== null && Number.isFinite(pos.stopLoss) ? Math.abs(pos.entryPrice - pos.stopLoss) : fallbackAtr * 1.5;
       const directionalProfit = pos.direction === "BUY" ? markPrice - pos.entryPrice : pos.entryPrice - markPrice;
       const currentRMultiple = stopRiskDist > 0 ? Number((directionalProfit / stopRiskDist).toFixed(2)) : 0;
+      const pendingReconciliation = pos.reconciliationStatus === "RECONCILIATION_REQUIRED" || pos.reconciliationStatus === "CLOSE_PENDING" || pos.reconciliationStatus === "PARTIAL_CLOSE_PENDING";
+      if (pendingReconciliation) {
+        if (manualTrigger) {
+          const ev = {
+            eventId: `sup-${crypto8.randomBytes(4).toString("hex")}`,
+            timestamp: nowIso,
+            environment: pos.environment,
+            positionId: pos.positionId,
+            dealId: pos.dealId,
+            brokerEpic: pos.brokerEpic,
+            action: "HOLD",
+            executed: false,
+            previousStopLoss: pos.stopLoss,
+            newStopLoss: pos.stopLoss,
+            currentRMultiple,
+            spreadToAtrPct,
+            volatilityRatio,
+            rationale: `Position awaiting broker reconciliation (${pos.reconciliationStatus}); duplicate close/amend actions suppressed`
+          };
+          this.pushEvent(ev);
+          return ev;
+        }
+        return null;
+      }
       const quoteAgeMs = quote ? Date.now() - Date.parse(quote.ingestedAt) : Infinity;
       if (!quote || quote.quality !== "VALID" || quoteAgeMs > policy.maxQuoteAgeMs * 2) {
         const ev = {
-          eventId: `sup-${crypto6.randomBytes(4).toString("hex")}`,
+          eventId: `sup-${crypto8.randomBytes(4).toString("hex")}`,
           timestamp: nowIso,
           environment: pos.environment,
           positionId: pos.positionId,
@@ -5227,33 +6984,34 @@ var PositionSupervisionEngine = class {
         this.pushEvent(ev);
         return ev;
       }
-      if (account && account.equity > 0) {
-        const marginLevelPct = account.usedMargin > 0 ? account.equity / account.usedMargin * 100 : 999;
-        const marginWarningThreshold = state.leverageMargin?.marginCallWarningPct ?? 120;
-        if (marginLevelPct < marginWarningThreshold) {
-          const ev = {
-            eventId: `sup-${crypto6.randomBytes(4).toString("hex")}`,
-            timestamp: nowIso,
-            environment: pos.environment,
-            positionId: pos.positionId,
-            dealId: pos.dealId,
-            brokerEpic: pos.brokerEpic,
-            action: "ALERT_MARGIN_PRESSURE",
-            executed: false,
-            previousStopLoss: pos.stopLoss,
-            newStopLoss: pos.stopLoss,
-            currentRMultiple,
-            spreadToAtrPct,
-            volatilityRatio,
-            rationale: `Margin level ${marginLevelPct.toFixed(1)}% below warning threshold ${marginWarningThreshold}%`
-          };
-          this.pushEvent(ev);
-          return ev;
-        }
-      }
-      if (spreadToAtrPct > cfg.maxSpreadToAtrWarningPct) {
+      const marginLevelPct = account && account.equity > 0 && account.usedMargin > 0 ? account.equity / account.usedMargin * 100 : null;
+      const marginWarningThreshold = state.leverageMargin?.marginCallWarningPct ?? 120;
+      const criticalMarginThreshold = Math.max(85, marginWarningThreshold * 0.8);
+      const isCriticalMarginBreach = marginLevelPct !== null && marginLevelPct < criticalMarginThreshold;
+      if (marginLevelPct !== null && marginLevelPct < marginWarningThreshold && !isCriticalMarginBreach) {
         const ev = {
-          eventId: `sup-${crypto6.randomBytes(4).toString("hex")}`,
+          eventId: `sup-${crypto8.randomBytes(4).toString("hex")}`,
+          timestamp: nowIso,
+          environment: pos.environment,
+          positionId: pos.positionId,
+          dealId: pos.dealId,
+          brokerEpic: pos.brokerEpic,
+          action: "ALERT_MARGIN_PRESSURE",
+          executed: false,
+          previousStopLoss: pos.stopLoss,
+          newStopLoss: pos.stopLoss,
+          currentRMultiple,
+          spreadToAtrPct,
+          volatilityRatio,
+          rationale: `Margin level ${marginLevelPct.toFixed(1)}% below warning threshold ${marginWarningThreshold}%`
+        };
+        this.pushEvent(ev);
+        return ev;
+      }
+      const activeMgmtOn = state.atieConfig?.activeTradeManagementEnabled !== false;
+      if (!isCriticalMarginBreach && spreadToAtrPct > cfg.maxSpreadToAtrWarningPct && spreadToAtrPct < 55) {
+        const ev = {
+          eventId: `sup-${crypto8.randomBytes(4).toString("hex")}`,
           timestamp: nowIso,
           environment: pos.environment,
           positionId: pos.positionId,
@@ -5271,9 +7029,9 @@ var PositionSupervisionEngine = class {
         this.pushEvent(ev);
         return ev;
       }
-      if (volatilityRatio >= cfg.volatilitySpikeMultiplier) {
+      if (!isCriticalMarginBreach && volatilityRatio >= cfg.volatilitySpikeMultiplier) {
         const ev = {
-          eventId: `sup-${crypto6.randomBytes(4).toString("hex")}`,
+          eventId: `sup-${crypto8.randomBytes(4).toString("hex")}`,
           timestamp: nowIso,
           environment: pos.environment,
           positionId: pos.positionId,
@@ -5291,11 +7049,11 @@ var PositionSupervisionEngine = class {
         this.pushEvent(ev);
         return ev;
       }
-      if (pos.strategyId) {
+      if (!isCriticalMarginBreach && pos.strategyId) {
         const recentCmds = state.orders.filter((o) => o.strategyId === pos.strategyId && o.state === "REJECTED").slice(0, 5);
         if (recentCmds.length >= 4) {
           const ev = {
-            eventId: `sup-${crypto6.randomBytes(4).toString("hex")}`,
+            eventId: `sup-${crypto8.randomBytes(4).toString("hex")}`,
             timestamp: nowIso,
             environment: pos.environment,
             positionId: pos.positionId,
@@ -5314,7 +7072,6 @@ var PositionSupervisionEngine = class {
           return ev;
         }
       }
-      const activeMgmtOn = state.atieConfig?.activeTradeManagementEnabled !== false;
       if (inst && candles && candles.length >= 20) {
         const lastPartialMs = this.lastPartialCloseAtMs.get(pos.positionId) ?? 0;
         const partialCooldownActive = Date.now() - lastPartialMs < 10 * 6e4;
@@ -5323,18 +7080,22 @@ var PositionSupervisionEngine = class {
           instrument: inst,
           quote,
           candles,
+          higherTfCandles,
           bestAlternative: bestAlt,
-          partialAlreadyTaken: partialCooldownActive
+          partialAlreadyTaken: partialCooldownActive,
+          marginLevelPct,
+          marginWarningThresholdPct: marginWarningThreshold
         });
         let executed = false;
         if (activeMgmtOn && cfg.autoAdjustProtection && decision.action !== "HOLD") {
           try {
-            if (decision.action === "TRAIL_STOP" && decision.suggestedStopLevel !== null) {
+            if ((decision.action === "TRAIL_STOP" || decision.action === "PROTECT_PROFIT") && decision.suggestedStopLevel !== null) {
               await this.riskEngine.amendPosition(
                 pos.positionId,
                 decision.suggestedStopLevel,
                 pos.takeProfit,
-                "ATHEER Active AI Manager"
+                "ATHEER Active AI Manager",
+                { preventLoosening: true }
               );
               executed = true;
             } else if (decision.action === "PARTIAL_CLOSE" && !partialCooldownActive && decision.suggestedCloseFraction > 0) {
@@ -5343,26 +7104,39 @@ var PositionSupervisionEngine = class {
                 { closeFraction: decision.suggestedCloseFraction, allowFullFallback: false },
                 "ATHEER Active AI Manager"
               );
-              executed = true;
-              this.lastPartialCloseAtMs.set(pos.positionId, Date.now());
-              if (!pRes.closedFull && decision.suggestedStopLevel !== null) {
+              executed = pRes.position.reconciliationStatus !== "RECONCILIATION_REQUIRED";
+              if (executed) {
+                this.lastPartialCloseAtMs.set(pos.positionId, Date.now());
+              }
+              if (!pRes.closedFull && executed && decision.suggestedStopLevel !== null) {
                 await this.riskEngine.amendPosition(
                   pos.positionId,
                   decision.suggestedStopLevel,
                   pRes.position.takeProfit,
-                  "ATHEER Active AI Manager"
+                  "ATHEER Active AI Manager",
+                  { preventLoosening: true }
                 ).catch(() => {
                 });
               }
-            } else if (decision.action === "TAKE_PROFIT_NOW" || decision.action === "EXIT_FLAT") {
-              await this.riskEngine.closePosition(
+            } else if (EXIT_ACTIONS.has(decision.action)) {
+              const closedPos = await this.riskEngine.closePosition(
                 pos.positionId,
                 "ATHEER Active AI Manager"
               );
-              executed = true;
+              executed = closedPos.status === "CLOSED";
+              if (!executed) {
+                decision.rationale += " (Awaiting broker close confirmation reconciliation)";
+              }
             }
           } catch (err) {
             decision.rationale += ` (Deferred: ${err instanceof Error ? err.message : "unavailable"})`;
+          }
+        }
+        if (executed) {
+          const livePos = this.store.state.positions.find((p) => p.positionId === pos.positionId);
+          if (livePos) {
+            livePos.lastManagedAt = decision.evaluatedAt;
+            livePos.lastManagementAction = decision.action;
           }
         }
         decision.executed = executed;
@@ -5370,7 +7144,7 @@ var PositionSupervisionEngine = class {
         if (decision.action !== "HOLD" || manualTrigger) {
           const mappedAction = decision.action === "TRAIL_STOP" ? "TRAIL_STOP_LOSS" : decision.action;
           const ev = {
-            eventId: `sup-${crypto6.randomBytes(4).toString("hex")}`,
+            eventId: `sup-${crypto8.randomBytes(4).toString("hex")}`,
             timestamp: nowIso,
             environment: pos.environment,
             positionId: pos.positionId,
@@ -5425,7 +7199,8 @@ var PositionSupervisionEngine = class {
               pos.positionId,
               candidateSl,
               pos.takeProfit,
-              "ATHEER Position Supervision"
+              "ATHEER Position Supervision",
+              { preventLoosening: true }
             );
             executed = true;
           } catch (err) {
@@ -5435,7 +7210,7 @@ var PositionSupervisionEngine = class {
           rationale += " (Auto-adjust disabled; advisory recommendation only)";
         }
         const ev = {
-          eventId: `sup-${crypto6.randomBytes(4).toString("hex")}`,
+          eventId: `sup-${crypto8.randomBytes(4).toString("hex")}`,
           timestamp: nowIso,
           environment: pos.environment,
           positionId: pos.positionId,
@@ -5466,7 +7241,7 @@ var PositionSupervisionEngine = class {
       }
       if (manualTrigger) {
         const holdEv = {
-          eventId: `sup-${crypto6.randomBytes(4).toString("hex")}`,
+          eventId: `sup-${crypto8.randomBytes(4).toString("hex")}`,
           timestamp: nowIso,
           environment: pos.environment,
           positionId: pos.positionId,
@@ -5491,8 +7266,173 @@ var PositionSupervisionEngine = class {
   }
 };
 
+// server/referenceFeeds.ts
+var ReferenceFeedService = class {
+  constructor(marketFeed2) {
+    this.marketFeed = marketFeed2;
+    this.enabled = false;
+    this.quotes = [];
+    this.timer = null;
+    this.lastRefreshMs = 0;
+  }
+  isEnabled() {
+    return this.enabled;
+  }
+  setEnabled(next) {
+    this.enabled = Boolean(next);
+    if (!this.enabled) {
+      this.quotes = this.quotes.map((q) => ({ ...q, status: "OFFLINE" }));
+    }
+  }
+  start(intervalMs = 3e4) {
+    if (this.timer) clearInterval(this.timer);
+    this.timer = setInterval(() => {
+      if (this.enabled) {
+        void this.refreshFeeds("DEMO");
+      }
+    }, intervalMs);
+    this.timer.unref?.();
+  }
+  stop() {
+    if (this.timer) {
+      clearInterval(this.timer);
+      this.timer = null;
+    }
+  }
+  getQuotes() {
+    return [...this.quotes];
+  }
+  async refreshFeeds(environment = "DEMO") {
+    const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+    this.lastRefreshMs = Date.now();
+    if (!this.enabled) {
+      this.quotes = [
+        {
+          source: "REF_CRYPTO",
+          symbol: "BTCUSDT",
+          mappedEpic: "BTCUSD",
+          lastPrice: this.marketFeed.getQuote(environment, "BTCUSD")?.bid ?? 0,
+          changePct24h: 0,
+          volume24h: 0,
+          orderFlowImbalance: 0,
+          basisBps: 0,
+          status: "OFFLINE",
+          updatedAt: nowIso
+        },
+        {
+          source: "REF_FUTURES",
+          symbol: "CL=F",
+          mappedEpic: "OIL_CRUDE",
+          lastPrice: this.marketFeed.getQuote(environment, "OIL_CRUDE")?.bid ?? 0,
+          changePct24h: 0,
+          volume24h: 0,
+          orderFlowImbalance: 0,
+          basisBps: 0,
+          status: "OFFLINE",
+          updatedAt: nowIso
+        }
+      ];
+      return this.getQuotes();
+    }
+    const nextQuotes = [];
+    const btcLocal = this.marketFeed.getQuote(environment, "BTCUSD");
+    try {
+      const res = await fetch(
+        "https://api.binance.com/api/v3/ticker/24hr?symbol=BTCUSDT",
+        { signal: AbortSignal.timeout(2500) }
+      );
+      if (res.ok) {
+        const data = await res.json();
+        const lastPrice = Number(data.lastPrice ?? 0);
+        const changePct24h = Number(data.priceChangePercent ?? 0);
+        const volume24h = Number(data.quoteVolume ?? 0);
+        const localMid = btcLocal ? (btcLocal.bid + btcLocal.ask) / 2 : lastPrice;
+        const basisBps = localMid > 0 && lastPrice > 0 ? Number(((lastPrice - localMid) / localMid * 1e4).toFixed(2)) : 0;
+        const imbalance = Math.max(-1, Math.min(1, changePct24h / 5));
+        nextQuotes.push({
+          source: "REF_CRYPTO",
+          symbol: "BTCUSDT",
+          mappedEpic: "BTCUSD",
+          lastPrice: Number(lastPrice.toFixed(2)),
+          changePct24h: Number(changePct24h.toFixed(2)),
+          volume24h: Math.round(volume24h),
+          orderFlowImbalance: Number(imbalance.toFixed(3)),
+          basisBps,
+          status: lastPrice > 0 ? "LIVE" : "DEGRADED",
+          updatedAt: nowIso
+        });
+      } else {
+        throw new Error(`HTTP ${res.status}`);
+      }
+    } catch {
+      const synth = this.marketFeed.getSyntheticFlow(environment, "BTCUSD");
+      nextQuotes.push({
+        source: "REF_CRYPTO",
+        symbol: "BTCUSDT",
+        mappedEpic: "BTCUSD",
+        lastPrice: btcLocal ? Number(((btcLocal.bid + btcLocal.ask) / 2).toFixed(2)) : 0,
+        changePct24h: btcLocal?.changePct24h ?? 0,
+        volume24h: 0,
+        orderFlowImbalance: synth ? Math.max(-1, Math.min(1, synth.synthCvd / 10)) : 0,
+        basisBps: 0,
+        status: "DEGRADED",
+        updatedAt: nowIso
+      });
+    }
+    const oilLocal = this.marketFeed.getQuote(environment, "OIL_CRUDE");
+    try {
+      const res = await fetch(
+        "https://query1.finance.yahoo.com/v8/finance/chart/CL=F?interval=5m&range=1d",
+        { signal: AbortSignal.timeout(2500) }
+      );
+      if (res.ok) {
+        const json = await res.json();
+        const meta = json.chart?.result?.[0]?.meta;
+        const lastPrice = Number(meta?.regularMarketPrice ?? 0);
+        const prevClose = Number(meta?.chartPreviousClose ?? lastPrice);
+        const changePct = prevClose > 0 ? (lastPrice - prevClose) / prevClose * 100 : 0;
+        const localMid = oilLocal ? (oilLocal.bid + oilLocal.ask) / 2 : lastPrice;
+        const basisBps = localMid > 0 && lastPrice > 0 ? Number(((lastPrice - localMid) / localMid * 1e4).toFixed(2)) : 0;
+        nextQuotes.push({
+          source: "REF_FUTURES",
+          symbol: "CL=F",
+          mappedEpic: "OIL_CRUDE",
+          lastPrice: Number(lastPrice.toFixed(3)),
+          changePct24h: Number(changePct.toFixed(2)),
+          volume24h: Math.round(Number(meta?.regularMarketVolume ?? 0)),
+          orderFlowImbalance: Number(Math.max(-1, Math.min(1, changePct / 3)).toFixed(3)),
+          basisBps,
+          status: lastPrice > 0 ? "LIVE" : "DEGRADED",
+          updatedAt: nowIso
+        });
+      } else {
+        throw new Error(`HTTP ${res.status}`);
+      }
+    } catch {
+      const synth = this.marketFeed.getSyntheticFlow(environment, "OIL_CRUDE");
+      nextQuotes.push({
+        source: "REF_FUTURES",
+        symbol: "CL=F",
+        mappedEpic: "OIL_CRUDE",
+        lastPrice: oilLocal ? Number(((oilLocal.bid + oilLocal.ask) / 2).toFixed(3)) : 0,
+        changePct24h: oilLocal?.changePct24h ?? 0,
+        volume24h: 0,
+        orderFlowImbalance: synth ? Math.max(-1, Math.min(1, synth.synthCvd / 10)) : 0,
+        basisBps: 0,
+        status: "DEGRADED",
+        updatedAt: nowIso
+      });
+    }
+    this.quotes = nextQuotes;
+    return this.getQuotes();
+  }
+  getLastRefreshMs() {
+    return this.lastRefreshMs;
+  }
+};
+
 // server/riskAndOms.ts
-import crypto7 from "crypto";
+import crypto9 from "crypto";
 var RiskAndOmsEngine = class {
   constructor(store2, marketFeed2, capitalAdapter2, paperAdapter2, _deprecatedAuthService) {
     this.store = store2;
@@ -5500,12 +7440,19 @@ var RiskAndOmsEngine = class {
     this.capitalAdapter = capitalAdapter2;
     this.recentOrderTimestamps = [];
     this.idempotencyRegistry = /* @__PURE__ */ new Map();
+    this.inFlightPositionOps = /* @__PURE__ */ new Map();
+    this.inFlightPositionIdempotency = /* @__PURE__ */ new Map();
+    this.inFlightOrderIdempotency = /* @__PURE__ */ new Map();
+    this.lastLedgerSyncMs = {};
     this.paperAdapter = paperAdapter2 instanceof PaperExecutionAdapter ? paperAdapter2 : new PaperExecutionAdapter(store2, marketFeed2);
     if (!store2.state.outboxCommands) {
       store2.state.outboxCommands = [];
     }
     if (!store2.state.idempotencyRecords) {
       store2.state.idempotencyRecords = {};
+    }
+    if (!store2.state.positionIdempotencyRecords) {
+      store2.state.positionIdempotencyRecords = {};
     }
     for (const [k, v] of Object.entries(store2.state.idempotencyRecords)) {
       this.idempotencyRegistry.set(k, v);
@@ -5515,6 +7462,20 @@ var RiskAndOmsEngine = class {
         this.idempotencyRegistry.set(o.idempotencyKey, o.commandId);
         store2.state.idempotencyRecords[o.idempotencyKey] = o.commandId;
       }
+    }
+  }
+  async withPositionLock(positionId, operationName, fn) {
+    const activeOp = this.inFlightPositionOps.get(positionId);
+    if (activeOp) {
+      throw new Error(
+        `Concurrent position operation blocked: ${activeOp} already in progress for ${positionId}`
+      );
+    }
+    this.inFlightPositionOps.set(positionId, operationName);
+    try {
+      return await fn();
+    } finally {
+      this.inFlightPositionOps.delete(positionId);
     }
   }
   getAdapter(environment) {
@@ -5602,7 +7563,7 @@ var RiskAndOmsEngine = class {
     const prevSubMap = new Map(
       (targetAcc?.subAccounts ?? []).map((sa) => [sa.accountId, sa])
     );
-    const activeSubId = (options?.preferredAccountId && subAccounts.some((s) => s.accountId === options.preferredAccountId) ? options.preferredAccountId : void 0) ?? (targetAcc?.accountId && subAccounts.some((s) => s.accountId === targetAcc.accountId) ? targetAcc.accountId : void 0) ?? this.capitalAdapter.getCurrentAccountId(environment) ?? subAccounts.find((s) => s.preferred)?.accountId ?? subAccounts[0]?.accountId ?? null;
+    const activeSubId = (options?.preferredAccountId && subAccounts.some((s) => s.accountId === options.preferredAccountId) ? options.preferredAccountId : void 0) ?? (targetAcc?.accountId && subAccounts.some((s) => s.accountId === targetAcc.accountId) ? targetAcc.accountId : void 0) ?? (environment !== "PAPER" && typeof this.capitalAdapter.getCurrentAccountId === "function" ? this.capitalAdapter.getCurrentAccountId(environment) : void 0) ?? subAccounts.find((s) => s.preferred)?.accountId ?? subAccounts[0]?.accountId ?? null;
     const selectedSub = subAccounts.find((s) => s.accountId === activeSubId) ?? subAccounts[0];
     const fullSweep = options?.fullSubAccountSweep !== false;
     const exposedSubIds = /* @__PURE__ */ new Set([
@@ -5652,8 +7613,13 @@ var RiskAndOmsEngine = class {
     const envQuotes = this.marketFeed.getAllQuotes(environment);
     const subCurrencyMap = new Map(subAccounts.map((s) => [s.accountId, s.currency]));
     const defaultCurrency = selectedSub?.currency ?? targetAcc?.currency ?? "USD";
+    const prevOpen = this.store.state.positions.filter(
+      (p) => p.environment === environment && p.status === "OPEN"
+    );
+    const prevByDealId = new Map(prevOpen.map((p) => [p.dealId, p]));
     const liveOpenDealIds = new Set(liveOpen.map((p) => p.dealId));
     for (const lp of liveOpen) {
+      const prev = prevByDealId.get(lp.dealId);
       const inst = this.store.state.instruments.find((i) => i.brokerEpic === lp.brokerEpic);
       const acctCurr = subCurrencyMap.get(lp.accountId) ?? defaultCurrency;
       const rate = getQuoteToAccountRate(inst?.quoteCurrency ?? "USD", acctCurr, envQuotes);
@@ -5661,10 +7627,66 @@ var RiskAndOmsEngine = class {
       const contractSize = inst?.spec.contractSize ?? 1;
       lp.marginUsed = Number((lp.entryPrice * lp.size * contractSize * rate * marginPct).toFixed(2));
       lp.leverageUsed = inst?.spec.leverageMax ?? (marginPct > 0 ? Math.max(1, Math.round(1 / marginPct)) : 200);
+      if (prev) {
+        lp.initialSize = prev.initialSize ?? prev.size;
+        lp.realizedPartialPnl = prev.realizedPartialPnl ?? 0;
+        lp.partialCloseCount = prev.partialCloseCount ?? 0;
+        lp.lastPartialCloseAt = prev.lastPartialCloseAt ?? null;
+        lp.maxFavorablePrice = prev.maxFavorablePrice;
+        lp.maxAdversePrice = prev.maxAdversePrice;
+        lp.mfeR = prev.mfeR;
+        lp.maeR = prev.maeR;
+        lp.reconciliationStatus = prev.reconciliationStatus ?? "CONFIRMED";
+        lp.pendingCloseOutboxId = prev.pendingCloseOutboxId ?? null;
+        lp.lastManagedAt = prev.lastManagedAt ?? null;
+        lp.lastManagementAction = prev.lastManagementAction ?? null;
+        if (prev.origin === "STRATEGY") {
+          lp.origin = "STRATEGY";
+          lp.strategyId = prev.strategyId;
+        }
+      } else {
+        lp.initialSize = lp.size;
+        lp.realizedPartialPnl = lp.realizedPartialPnl ?? 0;
+        lp.partialCloseCount = lp.partialCloseCount ?? 0;
+        lp.reconciliationStatus = lp.reconciliationStatus ?? "CONFIRMED";
+        try {
+          postOpenMarginEncumbranceBatch(this.store.state, {
+            environment,
+            accountId: lp.accountId,
+            dealId: lp.dealId,
+            positionId: lp.positionId,
+            brokerEpic: lp.brokerEpic,
+            marginUsd: lp.marginUsed,
+            commissionUsd: lp.commissionPaid ?? 0,
+            currency: acctCurr
+          });
+          const hasDossier = this.store.state.tradeDossiers?.some(
+            (d) => d.positionId === lp.positionId || d.dealId === lp.dealId
+          );
+          if (!hasDossier) {
+            createTradeDossier(this.store.state, {
+              positionId: lp.positionId,
+              dealId: lp.dealId,
+              environment,
+              accountId: lp.accountId,
+              brokerEpic: lp.brokerEpic,
+              direction: lp.direction,
+              origin: lp.origin,
+              skillId: lp.strategyId ?? "manual_or_broker_sync",
+              requestedSize: lp.size,
+              executedPrice: lp.entryPrice,
+              stopLoss: lp.stopLoss,
+              takeProfit: lp.takeProfit,
+              entrySpreadPips: 0,
+              entryRationale: `Position reconciled from ${environment} execution (${lp.origin}).`
+            });
+          }
+        } catch {
+        }
+      }
+      const markPrice = lp.direction === "BUY" ? lp.currentBid : lp.currentAsk;
+      updatePositionExcursionTelemetry(lp, markPrice);
     }
-    const prevOpen = this.store.state.positions.filter(
-      (p) => p.environment === environment && p.status === "OPEN"
-    );
     const closedByBroker = [];
     const preservedUnqueriedOpen = [];
     for (const prev of prevOpen) {
@@ -5673,17 +7695,38 @@ var RiskAndOmsEngine = class {
         continue;
       }
       if (!liveOpenDealIds.has(prev.dealId)) {
+        const pendingCloseObx = (this.store.state.outboxCommands ?? []).find(
+          (o) => o.environment === environment && (o.operation === "CLOSE_POSITION" || o.operation === "PARTIAL_CLOSE_POSITION") && o.status === "RECONCILIATION_REQUIRED" && String(o.payload?.dealId ?? "") === prev.dealId
+        );
         const liveQ = this.marketFeed.getQuote(environment, prev.brokerEpic);
-        const closePrice = prev.direction === "BUY" ? liveQ?.bid ?? prev.currentBid ?? prev.entryPrice : liveQ?.ask ?? prev.currentAsk ?? prev.entryPrice;
+        let closePrice = prev.direction === "BUY" ? liveQ?.bid ?? prev.currentBid ?? prev.entryPrice : liveQ?.ask ?? prev.currentAsk ?? prev.entryPrice;
+        if (pendingCloseObx?.payload?.dealReference) {
+          try {
+            const confirm = await adapter.getConfirmation(
+              environment,
+              String(pendingCloseObx.payload.dealReference),
+              2
+            );
+            if (confirm.dealStatus === "ACCEPTED" && typeof confirm.level === "number") {
+              closePrice = confirm.level;
+            }
+          } catch {
+          }
+          pendingCloseObx.status = "CONFIRMED";
+          pendingCloseObx.lastError = null;
+          pendingCloseObx.updatedAt = nowIso;
+        }
         const inst = this.store.state.instruments.find((i) => i.brokerEpic === prev.brokerEpic);
         const contractSize = inst?.spec.contractSize ?? 1;
         const acctCurr = subCurrencyMap.get(prev.accountId) ?? defaultCurrency;
         const rate = getQuoteToAccountRate(inst?.quoteCurrency ?? "USD", acctCurr, envQuotes);
         const realized = (prev.direction === "BUY" ? (closePrice - prev.entryPrice) * prev.size * contractSize : (prev.entryPrice - closePrice) * prev.size * contractSize) * rate;
-        const realizedRounded = Number(realized.toFixed(2));
+        const realizedRounded = Number((realized + (prev.realizedPartialPnl ?? 0)).toFixed(2));
         const closedRecord = {
           ...prev,
           status: "CLOSED",
+          reconciliationStatus: "CONFIRMED",
+          pendingCloseOutboxId: null,
           closePrice,
           realizedPnl: realizedRounded,
           unrealizedPnl: 0,
@@ -5692,13 +7735,43 @@ var RiskAndOmsEngine = class {
         };
         closedByBroker.push(closedRecord);
         changed = true;
+        this.resolveAmbiguousIncident(prev.dealId, nowIso);
+        this.resolveAmbiguousIncident(prev.positionId, nowIso);
+        try {
+          postCloseSettlementBatch(this.store.state, {
+            environment,
+            accountId: prev.accountId,
+            dealId: prev.dealId,
+            positionId: prev.positionId,
+            brokerEpic: prev.brokerEpic,
+            releasedMarginUsd: prev.marginUsed,
+            realizedPnlUsd: Number(realized.toFixed(2)),
+            swapUsd: prev.financingCost ?? 0,
+            commissionUsd: prev.commissionPaid ?? 0,
+            currency: acctCurr,
+            externalRefSuffix: "broker-reconcile"
+          });
+          const closedPips = calculatePipsBetweenPrices(
+            prev.brokerEpic,
+            prev.entryPrice,
+            closePrice,
+            prev.direction
+          );
+          closeTradeDossier(this.store.state, {
+            positionId: prev.positionId,
+            realizedPnlUsd: realizedRounded,
+            realizedPips: closedPips,
+            closeReason: pendingCloseObx ? "OMS Reconciled Close" : "Broker Stop/Target Settlement"
+          });
+        } catch {
+        }
         this.store.appendAudit({
-          actor: "Capital.com Broker",
+          actor: pendingCloseObx ? "OMS Reconciler" : "Capital.com Broker",
           domain: "OMS",
           environment,
-          action: "POSITION_CLOSED_BY_BROKER",
+          action: pendingCloseObx ? "POSITION_CLOSE_RECONCILED" : "POSITION_CLOSED_BY_BROKER",
           correlationId: prev.dealId,
-          summary: `${prev.direction} ${prev.size} ${prev.brokerEpic} (${prev.accountName ?? prev.accountId}) closed externally by broker @ ${closePrice} (P&L ${realizedRounded >= 0 ? "+" : ""}$${realizedRounded.toFixed(2)})`
+          summary: `${prev.direction} ${prev.size} ${prev.brokerEpic} (${prev.accountName ?? prev.accountId}) confirmed closed @ ${closePrice} (P&L ${realizedRounded >= 0 ? "+" : ""}$${realizedRounded.toFixed(2)})`
         });
         this.store.pushNotification({
           category: "POSITION",
@@ -5712,6 +7785,39 @@ var RiskAndOmsEngine = class {
     const allEnvOpen = [...liveOpen, ...preservedUnqueriedOpen];
     if (prevOpen.length !== allEnvOpen.length) {
       changed = true;
+    }
+    for (const lp of allEnvOpen) {
+      if (lp.reconciliationStatus !== "RECONCILIATION_REQUIRED") continue;
+      const pendingObx = (this.store.state.outboxCommands ?? []).find(
+        (o) => o.environment === environment && (o.operation === "CLOSE_POSITION" || o.operation === "PARTIAL_CLOSE_POSITION") && o.status === "RECONCILIATION_REQUIRED" && String(o.payload?.dealId ?? "") === lp.dealId
+      );
+      if (pendingObx?.payload?.dealReference) {
+        try {
+          const confirm = await adapter.getConfirmation(
+            environment,
+            String(pendingObx.payload.dealReference),
+            1
+          );
+          if (confirm.dealStatus === "REJECTED") {
+            pendingObx.status = "FAILED";
+            pendingObx.lastError = confirm.reason ?? "Broker rejected close/partial-close";
+            pendingObx.updatedAt = nowIso;
+            lp.reconciliationStatus = "CONFIRMED";
+            lp.pendingCloseOutboxId = null;
+            this.resolveAmbiguousIncident(lp.dealId, nowIso);
+            changed = true;
+          } else if (confirm.dealStatus === "ACCEPTED" && pendingObx.operation === "PARTIAL_CLOSE_POSITION") {
+            pendingObx.status = "CONFIRMED";
+            pendingObx.lastError = null;
+            pendingObx.updatedAt = nowIso;
+            lp.reconciliationStatus = "CONFIRMED";
+            lp.pendingCloseOutboxId = null;
+            this.resolveAmbiguousIncident(lp.dealId, nowIso);
+            changed = true;
+          }
+        } catch {
+        }
+      }
     }
     const existingOther = this.store.state.positions.filter(
       (p) => p.environment !== environment || p.status === "CLOSED"
@@ -5797,8 +7903,80 @@ var RiskAndOmsEngine = class {
     if (resolvedAnyUnknown) {
       changed = true;
     }
+    if (environment !== "PAPER") {
+      const nowMs = Date.now();
+      const lastSync = this.lastLedgerSyncMs[environment] ?? 0;
+      if (options?.fullSubAccountSweep || nowMs - lastSync >= 3e4) {
+        const ledgerRes = await this.syncBrokerLedgerTransactions(
+          environment,
+          selectedSub?.accountId ?? activeSubId ?? void 0
+        ).catch(() => ({ inserted: 0 }));
+        if (ledgerRes.inserted > 0) {
+          changed = true;
+        }
+      }
+    }
     this.store.save();
     return { closedPositions: closedByBroker, changed };
+  }
+  async syncBrokerLedgerTransactions(environment, targetAccountId) {
+    if (environment === "PAPER") {
+      return { inserted: 0 };
+    }
+    if (!this.capitalAdapter.hasActiveSession(environment)) {
+      return { inserted: 0 };
+    }
+    this.lastLedgerSyncMs[environment] = Date.now();
+    const envAcc = this.store.state.accounts.find((a) => a.environment === environment);
+    const defaultAccountId = targetAccountId ?? this.capitalAdapter.getCurrentAccountId(environment) ?? envAcc?.accountId ?? `${environment.toLowerCase()}-account`;
+    const defaultCurrency = envAcc?.subAccounts?.find((sa) => sa.accountId === defaultAccountId)?.currency ?? envAcc?.currency ?? "USD";
+    const fromIso = new Date(Date.now() - 30 * 864e5).toISOString();
+    const rawTxs = await this.capitalAdapter.fetchTransactions(environment, fromIso);
+    let inserted = 0;
+    for (const tx of rawTxs) {
+      const rawType = tx.transactionType.toUpperCase();
+      let mappedType = "ADJUSTMENT";
+      if (rawType.includes("DEPOSIT") || rawType.includes("TRANSFER_IN")) {
+        mappedType = "DEPOSIT";
+      } else if (rawType.includes("WITHDRAW") || rawType.includes("TRANSFER_OUT")) {
+        mappedType = "WITHDRAWAL";
+      } else if (rawType.includes("SWAP") || rawType.includes("FINANC") || rawType.includes("OVERNIGHT")) {
+        mappedType = "FINANCING";
+      } else if (rawType.includes("COMM") || rawType.includes("FEE")) {
+        mappedType = "COMMISSION";
+      } else if (rawType.includes("PARTIAL")) {
+        mappedType = "PARTIAL_CLOSE";
+      } else if (rawType.includes("TRADE") || rawType.includes("CLOSE") || rawType.includes("PROFIT")) {
+        mappedType = "TRADE_CLOSE";
+      }
+      if (tx.dealId && (mappedType === "TRADE_CLOSE" || mappedType === "PARTIAL_CLOSE")) {
+        supersedeProvisionalDealLedger(this.store.state, environment, tx.dealId);
+      }
+      const extRef = `cap-tx-${environment}-${tx.reference}`;
+      const isFinancing = mappedType === "FINANCING";
+      const isComm = mappedType === "COMMISSION";
+      const isCashflow = mappedType === "DEPOSIT" || mappedType === "WITHDRAWAL";
+      const netSigned = mappedType === "WITHDRAWAL" ? -Math.abs(tx.amount) : mappedType === "DEPOSIT" ? Math.abs(tx.amount) : tx.amount;
+      const res = appendLedgerTransaction(this.store.state, {
+        externalRef: extRef,
+        environment,
+        accountId: defaultAccountId,
+        brokerEpic: tx.instrumentName,
+        dealId: tx.dealId,
+        type: mappedType,
+        size: tx.size,
+        grossAmount: isFinancing || isComm || isCashflow ? isCashflow ? netSigned : 0 : netSigned,
+        commission: isComm ? Math.abs(netSigned) : 0,
+        financing: isFinancing ? netSigned : 0,
+        netAmount: netSigned,
+        currency: tx.currency || defaultCurrency,
+        executedAt: tx.dateUtc,
+        source: "CAPITAL_COM",
+        note: tx.note || `${tx.transactionType}${tx.instrumentName ? ` \xB7 ${tx.instrumentName}` : ""}`
+      });
+      if (res.inserted) inserted++;
+    }
+    return { inserted };
   }
   roundToTick(price, tickSize) {
     if (price === void 0 || price === null || !Number.isFinite(price)) return null;
@@ -5957,10 +8135,19 @@ var RiskAndOmsEngine = class {
           pos.currentBid = q.bid;
           pos.currentAsk = q.ask;
           const markPrice = pos.direction === "BUY" ? q.bid : q.ask;
+          updatePositionExcursionTelemetry(pos, markPrice);
           const contractSize = inst?.spec.contractSize ?? 1;
           const rate = getQuoteToAccountRate(inst?.quoteCurrency ?? "USD", acctCurr, quotes);
           const pnl = (pos.direction === "BUY" ? (markPrice - pos.entryPrice) * pos.size * contractSize : (pos.entryPrice - markPrice) * pos.size * contractSize) * rate;
           pos.unrealizedPnl = Number(pnl.toFixed(2));
+          updateDossierExcursion(this.store.state, {
+            positionId: pos.positionId,
+            brokerEpic: pos.brokerEpic,
+            direction: pos.direction,
+            entryPrice: pos.entryPrice,
+            currentPrice: markPrice,
+            unrealizedPnlUsd: pos.unrealizedPnl
+          });
         }
         pnlBySub.set(pos.accountId, (pnlBySub.get(pos.accountId) ?? 0) + pos.unrealizedPnl);
       }
@@ -6017,14 +8204,42 @@ var RiskAndOmsEngine = class {
     }
     const quote = inst ? this.marketFeed.getQuote(req.environment, inst.brokerEpic) : void 0;
     const policy = state.riskPolicy[req.environment];
-    if (req.origin !== "MANUAL" && !policy.allowAutomatedTrading) {
-      checks.push({
-        code: "AUTOMATED_TRADING_DISABLED",
-        label: "Automated Trading Policy",
-        status: "FAIL",
-        detail: `${req.environment} Risk Policy has allowAutomatedTrading disabled`
-      });
-      reasons.push(`Automated trading disabled in ${req.environment} policy`);
+    if (req.origin !== "MANUAL") {
+      if (!policy.allowAutomatedTrading) {
+        checks.push({
+          code: "AUTOMATED_TRADING_DISABLED",
+          label: "Automated Trading Policy",
+          status: "FAIL",
+          detail: `${req.environment} Risk Policy has allowAutomatedTrading disabled`
+        });
+        reasons.push(`Automated trading disabled in ${req.environment} policy`);
+      }
+      const allowedUniverse = state.atieConfig?.automatedEpicsByEnv?.[req.environment] ?? [];
+      const epicCode = inst?.brokerEpic?.toUpperCase() ?? "";
+      if (allowedUniverse.length === 0) {
+        checks.push({
+          code: "AUTOMATED_UNIVERSE_EMPTY",
+          label: "Owner Automated Universe",
+          status: "FAIL",
+          detail: `Owner Automated Universe for ${req.environment} is empty \u2014 automated new entries are paused until instruments are selected`
+        });
+        reasons.push(`Owner Automated Universe for ${req.environment} is empty`);
+      } else if (!epicCode || !allowedUniverse.includes(epicCode)) {
+        checks.push({
+          code: "AUTOMATED_UNIVERSE_BLOCKED",
+          label: "Owner Automated Universe",
+          status: "FAIL",
+          detail: `${epicCode || req.instrumentId} is not in the Owner Automated Universe for ${req.environment}`
+        });
+        reasons.push(`${epicCode || req.instrumentId} not in ${req.environment} Automated Universe`);
+      } else {
+        checks.push({
+          code: "AUTOMATED_UNIVERSE_OK",
+          label: "Owner Automated Universe",
+          status: "PASS",
+          detail: `${epicCode} authorized in ${req.environment} Automated Universe`
+        });
+      }
     }
     if (!account) {
       checks.push({
@@ -6121,13 +8336,20 @@ var RiskAndOmsEngine = class {
         detail: `${inst.brokerEpic} (${inst.spec.specVersion}) TRADEABLE`
       });
     }
-    const quoteAgeMs = quote ? Date.now() - new Date(quote.ingestedAt).getTime() : Infinity;
-    if (!quote || quote.quality !== "VALID" || quoteAgeMs > policy.maxQuoteAgeMs) {
+    const ingestedAgeMs = quote ? Date.now() - Date.parse(quote.ingestedAt) : Infinity;
+    const brokerTsMs = quote ? Date.parse(quote.timestamp) : NaN;
+    const brokerAgeMs = Number.isFinite(brokerTsMs) ? Date.now() - brokerTsMs : Infinity;
+    const quoteAgeMs = Math.max(
+      Number.isFinite(ingestedAgeMs) ? ingestedAgeMs : Infinity,
+      brokerAgeMs
+    );
+    const effectiveMaxQuoteAgeMs = typeof req.strictMaxQuoteAgeMs === "number" && req.strictMaxQuoteAgeMs > 0 ? req.strictMaxQuoteAgeMs : req.origin === "AI_AGENT" ? Math.min(policy.maxQuoteAgeMs, 2e3) : policy.maxQuoteAgeMs;
+    if (!quote || quote.quality !== "VALID" || quoteAgeMs > effectiveMaxQuoteAgeMs) {
       checks.push({
         code: "QUOTE_STALE_OR_UNKNOWN",
         label: "Market Data Freshness",
         status: "FAIL",
-        detail: `Capital.com quote ${quote?.quality ?? "UNAVAILABLE"} (age ${Number.isFinite(quoteAgeMs) ? `${quoteAgeMs}ms` : "N/A"})`
+        detail: `Capital.com quote ${quote?.quality ?? "UNAVAILABLE"} (age ${Number.isFinite(quoteAgeMs) ? `${quoteAgeMs}ms` : "N/A"} > max ${effectiveMaxQuoteAgeMs}ms)`
       });
       reasons.push("Stale or unavailable Capital.com quote");
     } else {
@@ -6294,6 +8516,7 @@ var RiskAndOmsEngine = class {
     const existingAllocMargin = allocCheck.mode === "FLEXIBLE_POOL" ? totalOpenMargin : classUsedMargin;
     const budgetPct = allocCheck.limitPct;
     let recommendedSize = size;
+    let sizingDiagnostics;
     if (inst && account && account.equity > 0 && executablePrice > 0) {
       const sizingResult = computeMaxCompliantOrderSize({
         equity: account.equity,
@@ -6316,6 +8539,23 @@ var RiskAndOmsEngine = class {
         maxDealSize: inst.spec.maxDealSize
       });
       recommendedSize = sizingResult.recommendedSize;
+      sizingDiagnostics = computeSmallAccountSizingDiagnostics({
+        equity: account.equity,
+        executablePrice,
+        contractSize,
+        quoteToAccountRate,
+        stopDistance,
+        spreadPerUnit: quote?.spread ?? 0,
+        includeSpreadInRisk: req.orderType !== "MARKET" && state.positionSizing.includeEstimatedCosts,
+        effectiveMaxRiskPerTradePct,
+        effectiveMarginFactor,
+        maxPortfolioExposurePct: policy.maxPortfolioExposurePct,
+        marginReserveMinPct: policy.marginReserveMinPct,
+        assetClassBudgetPct: budgetPct,
+        minDealSize: inst.spec.minDealSize || 0.01,
+        sizeIncrement: inst.spec.sizeIncrement || inst.spec.minDealSize || 0.01,
+        sizingResult
+      });
     }
     if (account && account.equity > 0 && worstCaseRiskPct > effectiveMaxRiskPerTradePct) {
       checks.push({
@@ -6504,6 +8744,7 @@ var RiskAndOmsEngine = class {
       worstCaseRiskPct: Number(worstCaseRiskPct.toFixed(2)),
       recommendedSize,
       quoteToAccountRate: Number(quoteToAccountRate.toFixed(6)),
+      sizingDiagnostics,
       checks,
       reasons
     };
@@ -6515,7 +8756,24 @@ var RiskAndOmsEngine = class {
     const baseEq = account.balance > 0 ? account.balance : account.equity;
     if (baseEq <= 0) return { dailyLossPct: 0, weeklyLossPct: 0 };
     const nowMs = Date.now();
-    const todayPrefix = new Date(nowMs).toISOString().slice(0, 10);
+    const nowIso = new Date(nowMs).toISOString();
+    const ledgerWindow = computeLedgerTradingPnlInWindow(
+      this.store.state,
+      environment,
+      account.accountId,
+      { nowIso }
+    );
+    if (ledgerWindow.hasLedgerEntries) {
+      const effectiveTodayPnl2 = environment === "PAPER" ? ledgerWindow.todayTradingPnl : Math.min(account.realizedPnlToday, ledgerWindow.todayTradingPnl);
+      return {
+        dailyLossPct: Math.max(0, -effectiveTodayPnl2 / baseEq * 100),
+        weeklyLossPct: Math.max(
+          0,
+          -Math.min(effectiveTodayPnl2, ledgerWindow.weeklyTradingPnl) / baseEq * 100
+        )
+      };
+    }
+    const todayPrefix = nowIso.slice(0, 10);
     const weekCutoffMs = nowMs - 7 * 864e5;
     const envAcc = this.store.state.accounts.find((a) => a.environment === environment);
     const hasMultiSubs = (envAcc?.subAccounts?.length ?? 0) > 1;
@@ -6559,143 +8817,216 @@ var RiskAndOmsEngine = class {
         const priorCmd = state.orders.find((o) => o.commandId === existingId);
         if (priorCmd) return priorCmd;
       }
+      const inFlight = this.inFlightOrderIdempotency.get(effIdempotencyKey);
+      if (inFlight) {
+        return await inFlight;
+      }
     }
-    const preflight = await this.evaluatePreflight(req);
-    if (preflight.decision !== "APPROVE") {
-      throw new Error(preflight.reasons[0] || "Central Risk Preflight rejected order");
-    }
-    const account = this.resolveTargetAccount(req.environment, req.accountId);
-    const inst = state.instruments.find((i) => i.instrumentId === req.instrumentId);
-    const policy = state.riskPolicy[req.environment];
-    const adapter = this.getAdapter(req.environment);
-    this.recentOrderTimestamps.push(Date.now());
-    const nowIso = (/* @__PURE__ */ new Date()).toISOString();
-    const commandId = `cmd-${crypto7.randomBytes(4).toString("hex")}`;
-    const correlationId = `corr-${crypto7.randomBytes(4).toString("hex")}`;
-    const finalIdemKey = effIdempotencyKey ?? `idem-${commandId}`;
-    this.idempotencyRegistry.set(finalIdemKey, commandId);
-    if (!state.idempotencyRecords) state.idempotencyRecords = {};
-    state.idempotencyRecords[finalIdemKey] = commandId;
-    const roundedLimit = this.roundToTick(req.limitOrStopPrice, inst.spec.tickSize);
-    const roundedStop = this.roundToTick(req.stopLoss, inst.spec.tickSize);
-    const roundedTarget = this.roundToTick(req.takeProfit, inst.spec.tickSize);
-    const command = {
-      commandId,
-      correlationId,
-      idempotencyKey: finalIdemKey,
-      dealReference: null,
-      dealId: null,
-      environment: req.environment,
-      accountId: req.accountId,
-      accountName: account.accountName,
-      instrumentId: req.instrumentId,
-      brokerEpic: inst.brokerEpic,
-      specVersion: inst.spec.specVersion,
-      origin: req.origin,
-      strategyId: req.strategyId ?? null,
-      strategyVersion: req.strategyId ? state.strategies.find((s) => s.strategyId === req.strategyId)?.version ?? null : null,
-      direction: req.direction,
-      orderType: req.orderType,
-      size: req.requestedSize,
-      filledSize: 0,
-      remainingSize: req.requestedSize,
-      requestedPrice: preflight.executablePrice,
-      executedPrice: null,
-      stopLoss: roundedStop,
-      takeProfit: roundedTarget,
-      riskApprovalId: null,
-      riskPolicyRevision: policy.revision,
-      authorizationId: null,
-      state: "SUBMISSION_PENDING",
-      rejectReason: null,
-      brokerResponseSummary: `Risk preflight passed (${preflight.checks.length} checks); persisted to outbox before ${req.environment} submission`,
-      createdAt: nowIso,
-      updatedAt: nowIso
-    };
-    const outboxEntry = {
-      outboxId: `obx-${crypto7.randomBytes(4).toString("hex")}`,
-      commandId,
-      idempotencyKey: finalIdemKey,
-      environment: req.environment,
-      accountId: req.accountId,
-      operation: "CREATE_ORDER",
-      payload: {
-        epic: inst.brokerEpic,
+    const executeSubmission = async () => {
+      const preflight = await this.evaluatePreflight(req);
+      if (preflight.decision !== "APPROVE") {
+        throw new Error(preflight.reasons[0] || "Central Risk Preflight rejected order");
+      }
+      const account = this.resolveTargetAccount(req.environment, req.accountId);
+      const inst = state.instruments.find((i) => i.instrumentId === req.instrumentId);
+      const policy = state.riskPolicy[req.environment];
+      const adapter = this.getAdapter(req.environment);
+      this.recentOrderTimestamps.push(Date.now());
+      const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+      const commandId = `cmd-${crypto9.randomBytes(4).toString("hex")}`;
+      const correlationId = `corr-${crypto9.randomBytes(4).toString("hex")}`;
+      const finalIdemKey = effIdempotencyKey ?? `idem-${commandId}`;
+      this.idempotencyRegistry.set(finalIdemKey, commandId);
+      if (!state.idempotencyRecords) state.idempotencyRecords = {};
+      state.idempotencyRecords[finalIdemKey] = commandId;
+      const roundedLimit = this.roundToTick(req.limitOrStopPrice, inst.spec.tickSize);
+      const roundedStop = this.roundToTick(req.stopLoss, inst.spec.tickSize);
+      const roundedTarget = this.roundToTick(req.takeProfit, inst.spec.tickSize);
+      const command = {
+        commandId,
+        correlationId,
+        idempotencyKey: finalIdemKey,
+        dealReference: null,
+        dealId: null,
+        environment: req.environment,
+        accountId: req.accountId,
+        accountName: account.accountName,
+        instrumentId: req.instrumentId,
+        brokerEpic: inst.brokerEpic,
+        specVersion: inst.spec.specVersion,
+        origin: req.origin,
+        strategyId: req.strategyId ?? null,
+        strategyVersion: req.strategyId ? state.strategies.find((s) => s.strategyId === req.strategyId)?.version ?? null : null,
         direction: req.direction,
-        size: req.requestedSize,
         orderType: req.orderType,
-        level: roundedLimit,
-        stopLevel: roundedStop,
-        profitLevel: roundedTarget
-      },
-      status: "PENDING_DISPATCH",
-      attempts: 0,
-      lastError: null,
-      createdAt: nowIso,
-      updatedAt: nowIso
-    };
-    state.orders.unshift(command);
-    if (!state.outboxCommands) state.outboxCommands = [];
-    state.outboxCommands.unshift(outboxEntry);
-    if (state.outboxCommands.length > 250) state.outboxCommands.length = 250;
-    this.store.save();
-    try {
-      outboxEntry.attempts += 1;
-      outboxEntry.status = "DISPATCHED";
-      outboxEntry.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
-      command.state = "SUBMITTED";
-      this.store.save();
-      const submitRes = await adapter.submitOrder(
-        req.environment,
-        {
+        size: req.requestedSize,
+        filledSize: 0,
+        remainingSize: req.requestedSize,
+        requestedPrice: preflight.executablePrice,
+        executedPrice: null,
+        stopLoss: roundedStop,
+        takeProfit: roundedTarget,
+        riskApprovalId: null,
+        riskPolicyRevision: policy.revision,
+        authorizationId: null,
+        state: "SUBMISSION_PENDING",
+        rejectReason: null,
+        brokerResponseSummary: `Risk preflight passed (${preflight.checks.length} checks); persisted to outbox before ${req.environment} submission`,
+        createdAt: nowIso,
+        updatedAt: nowIso
+      };
+      const outboxEntry = {
+        outboxId: `obx-${crypto9.randomBytes(4).toString("hex")}`,
+        commandId,
+        idempotencyKey: finalIdemKey,
+        environment: req.environment,
+        accountId: req.accountId,
+        operation: "CREATE_ORDER",
+        payload: {
           epic: inst.brokerEpic,
           direction: req.direction,
           size: req.requestedSize,
           orderType: req.orderType,
-          level: req.orderType === "MARKET" ? void 0 : roundedLimit ?? void 0,
+          level: roundedLimit,
           stopLevel: roundedStop,
           profitLevel: roundedTarget
         },
-        req.accountId
-      );
-      command.dealReference = submitRes.dealReference;
-      const confirm = await adapter.getConfirmation(
-        req.environment,
-        submitRes.dealReference,
-        4
-      );
-      if (confirm.dealStatus === "ACCEPTED") {
-        const positionDealId = confirm.affectedDeals?.[0]?.dealId ?? confirm.dealId ?? submitRes.dealReference;
-        const confirmedSize = typeof confirm.size === "number" && confirm.size > 0 ? confirm.size : req.requestedSize;
-        command.dealId = positionDealId;
-        command.executedPrice = confirm.level ?? preflight.executablePrice;
-        if (confirmedSize < req.requestedSize) {
-          command.filledSize = confirmedSize;
-          command.remainingSize = Number((req.requestedSize - confirmedSize).toFixed(6));
-          command.state = "PARTIALLY_FILLED";
-          command.brokerResponseSummary = `${req.environment} partial fill (${confirmedSize}/${req.requestedSize}) (${positionDealId})`;
+        status: "PENDING_DISPATCH",
+        attempts: 0,
+        lastError: null,
+        createdAt: nowIso,
+        updatedAt: nowIso
+      };
+      state.orders.unshift(command);
+      if (!state.outboxCommands) state.outboxCommands = [];
+      state.outboxCommands.unshift(outboxEntry);
+      if (state.outboxCommands.length > 250) state.outboxCommands.length = 250;
+      this.store.save();
+      try {
+        outboxEntry.attempts += 1;
+        outboxEntry.status = "DISPATCHED";
+        outboxEntry.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+        command.state = "SUBMITTED";
+        this.store.save();
+        const submitRes = await adapter.submitOrder(
+          req.environment,
+          {
+            epic: inst.brokerEpic,
+            direction: req.direction,
+            size: req.requestedSize,
+            orderType: req.orderType,
+            level: req.orderType === "MARKET" ? void 0 : roundedLimit ?? void 0,
+            stopLevel: roundedStop,
+            profitLevel: roundedTarget
+          },
+          req.accountId
+        );
+        command.dealReference = submitRes.dealReference;
+        const confirm = await adapter.getConfirmation(
+          req.environment,
+          submitRes.dealReference,
+          4
+        );
+        if (confirm.dealStatus === "ACCEPTED") {
+          const positionDealId = confirm.affectedDeals?.[0]?.dealId ?? confirm.dealId ?? submitRes.dealReference;
+          const confirmedSize = typeof confirm.size === "number" && confirm.size > 0 ? confirm.size : req.requestedSize;
+          command.dealId = positionDealId;
+          command.executedPrice = confirm.level ?? preflight.executablePrice;
+          if (confirmedSize < req.requestedSize) {
+            command.filledSize = confirmedSize;
+            command.remainingSize = Number((req.requestedSize - confirmedSize).toFixed(6));
+            command.state = "PARTIALLY_FILLED";
+            command.brokerResponseSummary = `${req.environment} partial fill (${confirmedSize}/${req.requestedSize}) (${positionDealId})`;
+          } else {
+            command.filledSize = req.requestedSize;
+            command.remainingSize = 0;
+            command.state = req.orderType === "MARKET" ? "RECONCILED" : "CONFIRMED";
+            command.brokerResponseSummary = `${req.environment} deal confirmed (${positionDealId})`;
+          }
+          outboxEntry.status = "CONFIRMED";
+          outboxEntry.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+          try {
+            await this.reconcileBrokerState(req.environment);
+          } catch {
+          }
+          const reconciledPos = state.positions.find(
+            (p) => p.dealId === positionDealId && p.status === "OPEN"
+          );
+          if (reconciledPos) {
+            try {
+              postOpenMarginEncumbranceBatch(state, {
+                environment: req.environment,
+                accountId: req.accountId,
+                dealId: reconciledPos.dealId,
+                positionId: reconciledPos.positionId,
+                brokerEpic: inst.brokerEpic,
+                marginUsd: reconciledPos.marginUsed,
+                commissionUsd: reconciledPos.commissionPaid ?? 0,
+                currency: account.currency
+              });
+              const hasDossier = state.tradeDossiers?.some(
+                (d) => d.positionId === reconciledPos.positionId || d.dealId === reconciledPos.dealId
+              );
+              if (!hasDossier && req.origin !== "AI_AGENT") {
+                createTradeDossier(state, {
+                  positionId: reconciledPos.positionId,
+                  dealId: reconciledPos.dealId,
+                  environment: req.environment,
+                  accountId: req.accountId,
+                  brokerEpic: inst.brokerEpic,
+                  direction: req.direction,
+                  origin: req.origin,
+                  skillId: req.strategyId ?? (req.origin === "MANUAL" ? "manual_ticket" : "strategy"),
+                  requestedSize: confirmedSize,
+                  executedPrice: reconciledPos.entryPrice,
+                  stopLoss: reconciledPos.stopLoss,
+                  takeProfit: reconciledPos.takeProfit,
+                  entrySpreadPips: calculatePipsBetweenPrices(
+                    inst.brokerEpic,
+                    preflight.executablePrice,
+                    preflight.executablePrice + (this.marketFeed.getQuote(req.environment, inst.brokerEpic)?.spread ?? 0),
+                    "BUY"
+                  ),
+                  entryRationale: `${req.origin} execution via RiskWarden (${preflight.checks.length} checks PASS).`,
+                  riskChecksSummary: preflight.checks.map((c) => ({
+                    name: c.label,
+                    status: c.status,
+                    detail: c.detail
+                  }))
+                });
+              }
+            } catch {
+            }
+          }
+        } else if (confirm.dealStatus === "REJECTED") {
+          command.state = "REJECTED";
+          command.rejectReason = confirm.reason ?? confirm.status ?? "Rejected by broker";
+          command.brokerResponseSummary = `Broker rejected: ${command.rejectReason}`;
+          outboxEntry.status = "FAILED";
+          outboxEntry.lastError = command.rejectReason;
+          outboxEntry.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
         } else {
-          command.filledSize = req.requestedSize;
-          command.remainingSize = 0;
-          command.state = req.orderType === "MARKET" ? "RECONCILED" : "CONFIRMED";
-          command.brokerResponseSummary = `${req.environment} deal confirmed (${positionDealId})`;
+          command.state = "UNKNOWN";
+          command.brokerResponseSummary = `Ambiguous confirmation status (${confirm.dealStatus || "UNSPECIFIED"}); reconciliation required`;
+          outboxEntry.status = "RECONCILIATION_REQUIRED";
+          outboxEntry.lastError = command.brokerResponseSummary;
+          outboxEntry.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+          state.incidents.unshift({
+            incidentId: `INC-${String(state.incidents.length + 1).padStart(3, "0")}`,
+            severity: "HIGH",
+            status: "OPEN",
+            environment: req.environment,
+            title: `Ambiguous Broker Confirmation (${command.commandId})`,
+            summary: `Order ${command.direction} ${command.size} ${command.brokerEpic} returned status "${confirm.dealStatus || "UNKNOWN"}"; held in UNKNOWN for reconciliation.`,
+            blocksNewEntries: false,
+            owner: actor,
+            createdAt: (/* @__PURE__ */ new Date()).toISOString(),
+            resolvedAt: null
+          });
         }
-        outboxEntry.status = "CONFIRMED";
-        outboxEntry.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
-        try {
-          await this.reconcileBrokerState(req.environment);
-        } catch {
-        }
-      } else if (confirm.dealStatus === "REJECTED") {
-        command.state = "REJECTED";
-        command.rejectReason = confirm.reason ?? confirm.status ?? "Rejected by broker";
-        command.brokerResponseSummary = `Broker rejected: ${command.rejectReason}`;
-        outboxEntry.status = "FAILED";
-        outboxEntry.lastError = command.rejectReason;
-        outboxEntry.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
-      } else {
+      } catch (err) {
         command.state = "UNKNOWN";
-        command.brokerResponseSummary = `Ambiguous confirmation status (${confirm.dealStatus || "UNSPECIFIED"}); reconciliation required`;
+        command.brokerResponseSummary = err instanceof Error ? `${err.message} (reconcile required before any retry)` : "Broker transport ambiguity; reconcile required";
         outboxEntry.status = "RECONCILIATION_REQUIRED";
         outboxEntry.lastError = command.brokerResponseSummary;
         outboxEntry.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
@@ -6704,56 +9035,49 @@ var RiskAndOmsEngine = class {
           severity: "HIGH",
           status: "OPEN",
           environment: req.environment,
-          title: `Ambiguous Broker Confirmation (${command.commandId})`,
-          summary: `Order ${command.direction} ${command.size} ${command.brokerEpic} returned status "${confirm.dealStatus || "UNKNOWN"}"; held in UNKNOWN for reconciliation.`,
+          title: `Ambiguous Broker Response (${command.commandId})`,
+          summary: `Order ${command.direction} ${command.size} ${command.brokerEpic} entered UNKNOWN; blind retry suppressed pending read-only /confirms reconciliation.`,
           blocksNewEntries: false,
           owner: actor,
           createdAt: (/* @__PURE__ */ new Date()).toISOString(),
           resolvedAt: null
         });
+        try {
+          await this.reconcileBrokerState(req.environment);
+        } catch {
+        }
       }
-    } catch (err) {
-      command.state = "UNKNOWN";
-      command.brokerResponseSummary = err instanceof Error ? `${err.message} (reconcile required before any retry)` : "Broker transport ambiguity; reconcile required";
-      outboxEntry.status = "RECONCILIATION_REQUIRED";
-      outboxEntry.lastError = command.brokerResponseSummary;
-      outboxEntry.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
-      state.incidents.unshift({
-        incidentId: `INC-${String(state.incidents.length + 1).padStart(3, "0")}`,
-        severity: "HIGH",
-        status: "OPEN",
+      command.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+      this.refreshAccountMarkToMarket();
+      this.store.appendAudit({
+        actor,
+        domain: "OMS",
         environment: req.environment,
-        title: `Ambiguous Broker Response (${command.commandId})`,
-        summary: `Order ${command.direction} ${command.size} ${command.brokerEpic} entered UNKNOWN; blind retry suppressed pending read-only /confirms reconciliation.`,
-        blocksNewEntries: false,
-        owner: actor,
-        createdAt: (/* @__PURE__ */ new Date()).toISOString(),
-        resolvedAt: null
+        action: `ORDER_${command.state}`,
+        correlationId,
+        summary: `${command.direction} ${command.size} ${command.brokerEpic} -> ${command.state} (${command.dealId ?? command.dealReference ?? "N/A"})`
       });
-      try {
-        await this.reconcileBrokerState(req.environment);
-      } catch {
+      this.store.pushNotification({
+        category: "ORDER",
+        severity: command.state === "UNKNOWN" ? "CRITICAL" : command.state === "REJECTED" ? "WARNING" : "INFO",
+        environment: req.environment,
+        title: `Order ${command.state}: ${command.direction} ${command.brokerEpic}`,
+        message: `${command.size} units @ ${command.executedPrice ?? command.requestedPrice} (${command.brokerResponseSummary})`
+      });
+      this.store.save();
+      return command;
+    };
+    const pending = executeSubmission();
+    if (effIdempotencyKey) {
+      this.inFlightOrderIdempotency.set(effIdempotencyKey, pending);
+    }
+    try {
+      return await pending;
+    } finally {
+      if (effIdempotencyKey) {
+        this.inFlightOrderIdempotency.delete(effIdempotencyKey);
       }
     }
-    command.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
-    this.refreshAccountMarkToMarket();
-    this.store.appendAudit({
-      actor,
-      domain: "OMS",
-      environment: req.environment,
-      action: `ORDER_${command.state}`,
-      correlationId,
-      summary: `${command.direction} ${command.size} ${command.brokerEpic} -> ${command.state} (${command.dealId ?? command.dealReference ?? "N/A"})`
-    });
-    this.store.pushNotification({
-      category: "ORDER",
-      severity: command.state === "UNKNOWN" ? "CRITICAL" : command.state === "REJECTED" ? "WARNING" : "INFO",
-      environment: req.environment,
-      title: `Order ${command.state}: ${command.direction} ${command.brokerEpic}`,
-      message: `${command.size} units @ ${command.executedPrice ?? command.requestedPrice} (${command.brokerResponseSummary})`
-    });
-    this.store.save();
-    return command;
   }
   async reconcileUnknownOrder(commandId, actor) {
     const cmd = this.store.state.orders.find((o) => o.commandId === commandId);
@@ -6808,22 +9132,57 @@ var RiskAndOmsEngine = class {
     return cmd;
   }
   /**
-   * Risk-reducing close operation: precedes entry limits and persists CLOSE_PENDING
-   * outbox state prior to invoking the broker adapter.
+   * Risk-reducing close operation: precedes entry limits, enforces per-position concurrency locks
+   * and durable idempotency, persists CLOSE_PENDING outbox state prior to adapter dispatch, and
+   * never fabricates close prices or realized P&L when confirmation is pending/ambiguous/unavailable.
    */
-  async closePosition(positionId, actor) {
+  async closePosition(positionId, actor, options) {
+    const idempKey = options?.idempotencyKey;
+    if (idempKey) {
+      const existingRec = this.store.state.positionIdempotencyRecords?.[idempKey];
+      if (existingRec) {
+        const cachedPos = this.store.state.positions.find(
+          (p) => p.positionId === existingRec.positionId
+        );
+        if (cachedPos) return cachedPos;
+      }
+      const inFlight = this.inFlightPositionIdempotency.get(idempKey);
+      if (inFlight) return await inFlight;
+    }
+    const run = async () => this.withPositionLock(
+      positionId,
+      "CLOSE_POSITION",
+      () => this.executeClosePositionUnlocked(positionId, actor, idempKey)
+    );
+    if (idempKey) {
+      const p = run();
+      this.inFlightPositionIdempotency.set(idempKey, p);
+      try {
+        return await p;
+      } finally {
+        this.inFlightPositionIdempotency.delete(idempKey);
+      }
+    }
+    return run();
+  }
+  async executeClosePositionUnlocked(positionId, actor, idempotencyKey) {
     const pos = this.store.state.positions.find((p) => p.positionId === positionId);
     if (!pos) throw new Error("Position not found");
     if (pos.status === "CLOSED") return pos;
+    if (pos.reconciliationStatus === "RECONCILIATION_REQUIRED" || pos.reconciliationStatus === "CLOSE_PENDING") {
+      throw new Error(
+        `Position ${pos.dealId} already has an unconfirmed close awaiting broker reconciliation`
+      );
+    }
     const adapter = this.getAdapter(pos.environment);
     if (!adapter.hasActiveSession(pos.environment)) {
       throw new Error(`${pos.environment} session inactive \u2014 cannot close position`);
     }
     const nowIso = (/* @__PURE__ */ new Date()).toISOString();
     const outboxEntry = {
-      outboxId: `obx-${crypto7.randomBytes(4).toString("hex")}`,
-      commandId: `close-${pos.positionId}`,
-      idempotencyKey: `close-${pos.positionId}-${pos.dealId}`,
+      outboxId: `obx-${crypto9.randomBytes(4).toString("hex")}`,
+      commandId: `close-${pos.positionId}-${Date.now()}`,
+      idempotencyKey: idempotencyKey ?? `close-${pos.positionId}-${pos.dealId}-${Date.now()}`,
       environment: pos.environment,
       accountId: pos.accountId,
       operation: "CLOSE_POSITION",
@@ -6836,30 +9195,139 @@ var RiskAndOmsEngine = class {
     };
     if (!this.store.state.outboxCommands) this.store.state.outboxCommands = [];
     this.store.state.outboxCommands.unshift(outboxEntry);
+    pos.reconciliationStatus = "CLOSE_PENDING";
+    pos.pendingCloseOutboxId = outboxEntry.outboxId;
     this.store.save();
     outboxEntry.status = "DISPATCHED";
     outboxEntry.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
-    let closePrice = pos.direction === "BUY" ? pos.currentBid : pos.currentAsk;
+    let dealRef;
     try {
       const res = await adapter.closePosition(pos.environment, pos.dealId, pos.accountId);
-      if (res.dealReference) {
-        try {
-          const confirm = await adapter.getConfirmation(pos.environment, res.dealReference);
-          if (typeof confirm.level === "number") {
-            closePrice = confirm.level;
-          }
-        } catch {
-        }
+      dealRef = res.dealReference;
+      if (dealRef) {
+        outboxEntry.payload.dealReference = dealRef;
       }
-      outboxEntry.status = "CONFIRMED";
-      outboxEntry.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
     } catch (err) {
       outboxEntry.status = "RECONCILIATION_REQUIRED";
       outboxEntry.lastError = err instanceof Error ? err.message : "Close dispatch error";
       outboxEntry.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+      pos.reconciliationStatus = "RECONCILIATION_REQUIRED";
+      this.store.state.incidents.unshift({
+        incidentId: `inc-${crypto9.randomBytes(4).toString("hex")}`,
+        severity: "HIGH",
+        status: "OPEN",
+        environment: pos.environment,
+        title: `Close Dispatch Unconfirmed: ${pos.brokerEpic} (${pos.dealId})`,
+        summary: `${outboxEntry.lastError}; position retained OPEN as RECONCILIATION_REQUIRED without fabricating close price`,
+        blocksNewEntries: false,
+        owner: actor,
+        createdAt: (/* @__PURE__ */ new Date()).toISOString(),
+        resolvedAt: null
+      });
       this.store.save();
       throw err;
     }
+    if (!dealRef) {
+      outboxEntry.status = "RECONCILIATION_REQUIRED";
+      outboxEntry.lastError = "Broker close response omitted dealReference; reconciliation required";
+      outboxEntry.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+      pos.reconciliationStatus = "RECONCILIATION_REQUIRED";
+      this.store.state.incidents.unshift({
+        incidentId: `inc-${crypto9.randomBytes(4).toString("hex")}`,
+        severity: "HIGH",
+        status: "OPEN",
+        environment: pos.environment,
+        title: `Close Reconciliation Required: ${pos.brokerEpic} (${pos.dealId})`,
+        summary: outboxEntry.lastError,
+        blocksNewEntries: false,
+        owner: actor,
+        createdAt: (/* @__PURE__ */ new Date()).toISOString(),
+        resolvedAt: null
+      });
+      this.store.save();
+      return pos;
+    }
+    let confirm;
+    try {
+      confirm = await adapter.getConfirmation(pos.environment, dealRef, 4);
+    } catch (err) {
+      outboxEntry.status = "RECONCILIATION_REQUIRED";
+      outboxEntry.lastError = err instanceof Error ? err.message : "Close confirmation lookup unavailable";
+      outboxEntry.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+      pos.reconciliationStatus = "RECONCILIATION_REQUIRED";
+      this.store.state.incidents.unshift({
+        incidentId: `inc-${crypto9.randomBytes(4).toString("hex")}`,
+        severity: "HIGH",
+        status: "OPEN",
+        environment: pos.environment,
+        title: `Close Confirmation Pending: ${pos.brokerEpic} (${pos.dealId})`,
+        summary: `Confirmation lookup inconclusive (${outboxEntry.lastError}); position preserved OPEN as RECONCILIATION_REQUIRED without fabricated close price`,
+        blocksNewEntries: false,
+        owner: actor,
+        createdAt: (/* @__PURE__ */ new Date()).toISOString(),
+        resolvedAt: null
+      });
+      this.store.appendAudit({
+        actor,
+        domain: "OMS",
+        environment: pos.environment,
+        action: "POSITION_CLOSE_RECONCILIATION_REQUIRED",
+        correlationId: pos.dealId,
+        summary: `Close confirmation inconclusive for ${pos.brokerEpic} (${dealRef}): ${outboxEntry.lastError}`
+      });
+      this.store.save();
+      return pos;
+    }
+    if (confirm.dealStatus === "REJECTED") {
+      const rejectMsg = confirm.reason ?? confirm.status ?? "Broker rejected close request";
+      outboxEntry.status = "FAILED";
+      outboxEntry.lastError = rejectMsg;
+      outboxEntry.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+      pos.reconciliationStatus = "CONFIRMED";
+      pos.pendingCloseOutboxId = null;
+      this.store.appendAudit({
+        actor,
+        domain: "OMS",
+        environment: pos.environment,
+        action: "POSITION_CLOSE_REJECTED",
+        correlationId: pos.dealId,
+        summary: `Close rejected for ${pos.brokerEpic} (${pos.dealId}): ${rejectMsg}`
+      });
+      this.store.save();
+      throw new Error(rejectMsg);
+    }
+    if (confirm.dealStatus !== "ACCEPTED" || typeof confirm.level !== "number" || !Number.isFinite(confirm.level)) {
+      outboxEntry.status = "RECONCILIATION_REQUIRED";
+      outboxEntry.lastError = confirm.dealStatus !== "ACCEPTED" ? `Non-terminal broker close confirmation status "${confirm.dealStatus || "PENDING"}"` : "Broker close ACCEPTED confirmation omitted executed fill level; awaiting reconciliation";
+      outboxEntry.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+      pos.reconciliationStatus = "RECONCILIATION_REQUIRED";
+      this.store.state.incidents.unshift({
+        incidentId: `inc-${crypto9.randomBytes(4).toString("hex")}`,
+        severity: "HIGH",
+        status: "OPEN",
+        environment: pos.environment,
+        title: `Close Confirmation Pending: ${pos.brokerEpic} (${pos.dealId})`,
+        summary: `${outboxEntry.lastError}; position retained OPEN until broker account reconciliation confirms settlement`,
+        blocksNewEntries: false,
+        owner: actor,
+        createdAt: (/* @__PURE__ */ new Date()).toISOString(),
+        resolvedAt: null
+      });
+      this.store.appendAudit({
+        actor,
+        domain: "OMS",
+        environment: pos.environment,
+        action: "POSITION_CLOSE_RECONCILIATION_REQUIRED",
+        correlationId: pos.dealId,
+        summary: `${pos.brokerEpic} (${pos.dealId}): ${outboxEntry.lastError}`
+      });
+      this.store.save();
+      return pos;
+    }
+    const closePrice = confirm.level;
+    outboxEntry.status = "CONFIRMED";
+    outboxEntry.lastError = null;
+    outboxEntry.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
     const inst = this.store.state.instruments.find((i) => i.brokerEpic === pos.brokerEpic);
     const contractSize = inst?.spec.contractSize ?? 1;
     const acc = this.resolveTargetAccount(pos.environment, pos.accountId);
@@ -6869,13 +9337,78 @@ var RiskAndOmsEngine = class {
       acc?.currency ?? "USD",
       envQuotes
     );
-    const realized = (pos.direction === "BUY" ? (closePrice - pos.entryPrice) * pos.size * contractSize : (pos.entryPrice - closePrice) * pos.size * contractSize) * rate;
+    const realizedLeg = (pos.direction === "BUY" ? (closePrice - pos.entryPrice) * pos.size * contractSize : (pos.entryPrice - closePrice) * pos.size * contractSize) * rate;
+    const totalRealized = Number((realizedLeg + (pos.realizedPartialPnl ?? 0)).toFixed(2));
+    updatePositionExcursionTelemetry(pos, closePrice);
     pos.status = "CLOSED";
+    pos.reconciliationStatus = "CONFIRMED";
+    pos.pendingCloseOutboxId = null;
     pos.closePrice = closePrice;
-    pos.realizedPnl = Number(realized.toFixed(2));
+    pos.realizedPnl = totalRealized;
     pos.unrealizedPnl = 0;
     pos.closedAt = (/* @__PURE__ */ new Date()).toISOString();
     pos.lastReconciledAt = pos.closedAt;
+    if (idempotencyKey) {
+      if (!this.store.state.positionIdempotencyRecords) {
+        this.store.state.positionIdempotencyRecords = {};
+      }
+      this.store.state.positionIdempotencyRecords[idempotencyKey] = {
+        positionId: pos.positionId,
+        operation: "CLOSE",
+        closedSize: pos.size,
+        closedFull: true,
+        resolvedAt: pos.closedAt
+      };
+    }
+    if (pos.environment !== "PAPER") {
+      appendLedgerTransaction(this.store.state, {
+        externalRef: `oms-close-${pos.dealId}-${pos.closedAt}`,
+        environment: pos.environment,
+        accountId: pos.accountId,
+        brokerEpic: pos.brokerEpic,
+        dealId: pos.dealId,
+        positionId: pos.positionId,
+        type: "TRADE_CLOSE",
+        size: pos.size,
+        price: closePrice,
+        grossAmount: Number(realizedLeg.toFixed(2)),
+        commission: 0,
+        financing: 0,
+        netAmount: Number(realizedLeg.toFixed(2)),
+        currency: acc?.currency ?? "USD",
+        executedAt: pos.closedAt,
+        source: "CAPITAL_COM",
+        note: `Provisional close ${pos.direction} ${pos.size} ${pos.brokerEpic} @ ${closePrice}`
+      });
+    }
+    try {
+      postCloseSettlementBatch(this.store.state, {
+        environment: pos.environment,
+        accountId: pos.accountId,
+        dealId: pos.dealId,
+        positionId: pos.positionId,
+        brokerEpic: pos.brokerEpic,
+        releasedMarginUsd: pos.marginUsed,
+        realizedPnlUsd: Number(realizedLeg.toFixed(2)),
+        swapUsd: pos.financingCost ?? 0,
+        commissionUsd: pos.commissionPaid ?? 0,
+        currency: acc?.currency ?? "USD",
+        externalRefSuffix: "oms-close"
+      });
+      const realizedPips = calculatePipsBetweenPrices(
+        pos.brokerEpic,
+        pos.entryPrice,
+        closePrice,
+        pos.direction
+      );
+      closeTradeDossier(this.store.state, {
+        positionId: pos.positionId,
+        realizedPnlUsd: totalRealized,
+        realizedPips,
+        closeReason: `${actor} Direct Close`
+      });
+    } catch {
+    }
     await this.reconcileBrokerState(pos.environment);
     this.store.appendAudit({
       actor,
@@ -6883,204 +9416,502 @@ var RiskAndOmsEngine = class {
       environment: pos.environment,
       action: "POSITION_CLOSED",
       correlationId: pos.dealId,
-      summary: `Closed ${pos.direction} ${pos.size} ${pos.brokerEpic} @ ${closePrice} on ${pos.environment}`
+      summary: `Confirmed close ${pos.direction} ${pos.size} ${pos.brokerEpic} @ ${closePrice} on ${pos.environment} (Realized ${totalRealized >= 0 ? "+" : ""}$${totalRealized.toFixed(2)})`
     });
     this.store.pushNotification({
       category: "POSITION",
       severity: "INFO",
       environment: pos.environment,
       title: `Position Closed: ${pos.brokerEpic}`,
-      message: `Closed @ ${closePrice} on ${pos.environment}`
+      message: `Confirmed closed @ ${closePrice} on ${pos.environment}`
     });
     this.store.save();
     return pos;
   }
   /**
-   * Risk-reducing partial close operation: precedes new-entry limits (permitted even when
-   * emergency new-entry halt or daily loss caps are active), quantizes close size to broker
-   * increments, rolls tiny remainders cleanly to full close, and refuses accidental opposing
-   * hedging legs when Capital.com hedgingMode is enabled.
+   * Risk-reducing partial close operation: precedes new-entry limits, enforces per-position
+   * locking & durable idempotency, requires terminal ACCEPTED broker confirmation, verifies
+   * post-close netting size reduction (guarding against unintended hedging legs), and refuses
+   * opposing market orders when hedgingMode is enabled.
    */
   async partialClosePosition(positionId, options, actor) {
-    const pos = this.store.state.positions.find((p) => p.positionId === positionId);
-    if (!pos) throw new Error("Position not found");
-    if (pos.status === "CLOSED") {
-      return { position: pos, closedSize: 0, closedFull: true };
-    }
-    const adapter = this.getAdapter(pos.environment);
-    if (!adapter.hasActiveSession(pos.environment)) {
-      throw new Error(`${pos.environment} session inactive \u2014 cannot partially close position`);
-    }
-    const inst = this.store.state.instruments.find(
-      (i) => i.instrumentId === pos.instrumentId || i.brokerEpic === pos.brokerEpic
-    );
-    if (inst && inst.marketStatus !== "TRADEABLE") {
-      throw new Error(
-        `${pos.brokerEpic} market status is ${inst.marketStatus}; partial close requires TRADEABLE status`
-      );
-    }
-    const quote = this.marketFeed.getQuote(pos.environment, pos.brokerEpic);
-    if (quote && quote.quality !== "VALID") {
-      throw new Error(
-        `Quote quality for ${pos.brokerEpic} is ${quote.quality}; partial close blocked on degraded quote`
-      );
-    }
-    const minDealSize = inst?.spec.minDealSize ?? 0.01;
-    const sizeIncrement = inst?.spec.sizeIncrement ?? 0.01;
-    const rawFraction = typeof options.closeSize === "number" && options.closeSize > 0 ? options.closeSize / Math.max(pos.size, 1e-8) : options.closeFraction ?? 0.5;
-    const quant = quantizePartialCloseSize({
-      openSize: pos.size,
-      closeFraction: rawFraction,
-      minDealSize,
-      sizeIncrement
-    });
-    if (quant.convertedToFullClose) {
-      const closedPos = await this.closePosition(positionId, actor);
-      return { position: closedPos, closedSize: pos.size, closedFull: true };
-    }
-    const closedSize = quant.closeSize;
-    if (pos.environment !== "PAPER") {
-      const prefs = this.capitalAdapter.getCachedPreferences(pos.environment);
-      if (prefs?.hedgingMode) {
-        if (options.allowFullFallback) {
-          const closedPos = await this.closePosition(positionId, actor);
-          return { position: closedPos, closedSize: pos.size, closedFull: true };
+    const idempKey = options.idempotencyKey;
+    if (idempKey) {
+      const existingRec = this.store.state.positionIdempotencyRecords?.[idempKey];
+      if (existingRec) {
+        const cachedPos = this.store.state.positions.find(
+          (p) => p.positionId === existingRec.positionId
+        );
+        if (cachedPos) {
+          return {
+            position: cachedPos,
+            closedSize: existingRec.closedSize ?? 0,
+            closedFull: Boolean(existingRec.closedFull || cachedPos.status === "CLOSED")
+          };
         }
+      }
+      const inFlight = this.inFlightPositionIdempotency.get(idempKey);
+      if (inFlight) {
+        return await inFlight;
+      }
+    }
+    const run = async () => this.withPositionLock(positionId, "PARTIAL_CLOSE", async () => {
+      const pos = this.store.state.positions.find((p) => p.positionId === positionId);
+      if (!pos) throw new Error("Position not found");
+      if (pos.status === "CLOSED") {
+        return { position: pos, closedSize: 0, closedFull: true };
+      }
+      if (pos.reconciliationStatus === "RECONCILIATION_REQUIRED" || pos.reconciliationStatus === "CLOSE_PENDING" || pos.reconciliationStatus === "PARTIAL_CLOSE_PENDING") {
         throw new Error(
-          "Hedging mode active on broker account; use full Close or Trail SL instead of opposing partial order"
+          `Position ${pos.dealId} is awaiting reconciliation (${pos.reconciliationStatus}); resolve before partial close`
         );
       }
-    }
-    const nowIso = (/* @__PURE__ */ new Date()).toISOString();
-    const outboxEntry = {
-      outboxId: `obx-${crypto7.randomBytes(4).toString("hex")}`,
-      commandId: `pclose-${pos.positionId}-${Date.now()}`,
-      idempotencyKey: `pclose-${pos.positionId}-${pos.dealId}-${closedSize}-${Math.floor(Date.now() / 5e3)}`,
-      environment: pos.environment,
-      accountId: pos.accountId,
-      operation: "PARTIAL_CLOSE_POSITION",
-      payload: {
-        dealId: pos.dealId,
-        epic: pos.brokerEpic,
-        closeSize: closedSize,
-        remainingTarget: Number((pos.size - closedSize).toFixed(6))
-      },
-      status: "PENDING_DISPATCH",
-      attempts: 1,
-      lastError: null,
-      createdAt: nowIso,
-      updatedAt: nowIso
-    };
-    if (!this.store.state.outboxCommands) this.store.state.outboxCommands = [];
-    this.store.state.outboxCommands.unshift(outboxEntry);
-    this.store.save();
-    outboxEntry.status = "DISPATCHED";
-    outboxEntry.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
-    let closedFull = false;
-    try {
-      if (pos.environment === "PAPER") {
-        const res = await this.paperAdapter.partialClosePosition(
-          "PAPER",
-          pos.dealId,
-          closedSize,
-          pos.accountId
+      const adapter = this.getAdapter(pos.environment);
+      if (!adapter.hasActiveSession(pos.environment)) {
+        throw new Error(`${pos.environment} session inactive \u2014 cannot partially close position`);
+      }
+      const inst = this.store.state.instruments.find(
+        (i) => i.instrumentId === pos.instrumentId || i.brokerEpic === pos.brokerEpic
+      );
+      if (inst && inst.marketStatus !== "TRADEABLE") {
+        throw new Error(
+          `${pos.brokerEpic} market status is ${inst.marketStatus}; partial close requires TRADEABLE status`
         );
-        closedFull = res.closedFull;
-      } else {
-        const oppositeDir = pos.direction === "BUY" ? "SELL" : "BUY";
-        const submitRes = await adapter.submitOrder(
-          pos.environment,
-          {
-            epic: pos.brokerEpic,
-            direction: oppositeDir,
-            size: closedSize,
-            orderType: "MARKET"
-          },
-          pos.accountId
+      }
+      const quote = this.marketFeed.getQuote(pos.environment, pos.brokerEpic);
+      if (quote && quote.quality !== "VALID") {
+        throw new Error(
+          `Quote quality for ${pos.brokerEpic} is ${quote.quality}; partial close blocked on degraded quote`
         );
-        const confirm = await adapter.getConfirmation(
-          pos.environment,
-          submitRes.dealReference,
-          4
+      }
+      const minDealSize = inst?.spec.minDealSize ?? 0.01;
+      const sizeIncrement = inst?.spec.sizeIncrement ?? 0.01;
+      const rawFraction = typeof options.closeSize === "number" && options.closeSize > 0 ? options.closeSize / Math.max(pos.size, 1e-8) : options.closeFraction ?? 0.5;
+      const quant = quantizePartialCloseSize({
+        openSize: pos.size,
+        closeFraction: rawFraction,
+        minDealSize,
+        sizeIncrement
+      });
+      if (quant.convertedToFullClose) {
+        const sizeBefore2 = pos.size;
+        const closedPos = await this.executeClosePositionUnlocked(
+          positionId,
+          actor,
+          idempKey
         );
-        if (confirm.dealStatus === "REJECTED") {
-          throw new Error(confirm.reason ?? confirm.status ?? "Broker rejected partial close order");
+        return {
+          position: closedPos,
+          closedSize: closedPos.status === "CLOSED" ? sizeBefore2 : 0,
+          closedFull: closedPos.status === "CLOSED"
+        };
+      }
+      let closedSize = quant.closeSize;
+      if (pos.environment !== "PAPER") {
+        let prefs = this.capitalAdapter.getCachedPreferences(pos.environment);
+        if (!prefs && typeof this.capitalAdapter.fetchAccountPreferences === "function") {
+          prefs = await this.capitalAdapter.fetchAccountPreferences(pos.environment).catch(() => null);
+        }
+        if (prefs?.hedgingMode) {
+          if (options.allowFullFallback) {
+            const sizeBefore2 = pos.size;
+            const closedPos = await this.executeClosePositionUnlocked(
+              positionId,
+              actor,
+              idempKey
+            );
+            return {
+              position: closedPos,
+              closedSize: closedPos.status === "CLOSED" ? sizeBefore2 : 0,
+              closedFull: closedPos.status === "CLOSED"
+            };
+          }
+          throw new Error(
+            "Hedging mode active on broker account; use full Close or Trail SL instead of opposing partial order"
+          );
         }
       }
-      outboxEntry.status = "CONFIRMED";
-      outboxEntry.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
-    } catch (err) {
-      outboxEntry.status = "RECONCILIATION_REQUIRED";
-      outboxEntry.lastError = err instanceof Error ? err.message : "Partial close dispatch error";
-      outboxEntry.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+      const sizeBefore = pos.size;
+      const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+      const outboxEntry = {
+        outboxId: `obx-${crypto9.randomBytes(4).toString("hex")}`,
+        commandId: `pclose-${pos.positionId}-${Date.now()}`,
+        idempotencyKey: idempKey ?? `pclose-${pos.positionId}-${pos.dealId}-${closedSize}-${Date.now()}`,
+        environment: pos.environment,
+        accountId: pos.accountId,
+        operation: "PARTIAL_CLOSE_POSITION",
+        payload: {
+          dealId: pos.dealId,
+          epic: pos.brokerEpic,
+          closeSize: closedSize,
+          sizeBefore,
+          remainingTarget: Number((pos.size - closedSize).toFixed(6))
+        },
+        status: "PENDING_DISPATCH",
+        attempts: 1,
+        lastError: null,
+        createdAt: nowIso,
+        updatedAt: nowIso
+      };
+      if (!this.store.state.outboxCommands) this.store.state.outboxCommands = [];
+      this.store.state.outboxCommands.unshift(outboxEntry);
+      pos.reconciliationStatus = "PARTIAL_CLOSE_PENDING";
+      pos.pendingCloseOutboxId = outboxEntry.outboxId;
       this.store.save();
-      throw err;
+      outboxEntry.status = "DISPATCHED";
+      outboxEntry.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+      let closedFull = false;
+      let confirmLevel;
+      try {
+        if (pos.environment === "PAPER") {
+          const res = await this.paperAdapter.partialClosePosition(
+            "PAPER",
+            pos.dealId,
+            closedSize,
+            pos.accountId
+          );
+          closedFull = res.closedFull;
+          outboxEntry.payload.dealReference = res.dealReference;
+          const pConfirm = await this.paperAdapter.getConfirmation("PAPER", res.dealReference);
+          confirmLevel = pConfirm.level;
+        } else {
+          const oppositeDir = pos.direction === "BUY" ? "SELL" : "BUY";
+          const sameEnvOppositeBefore = new Set(
+            this.store.state.positions.filter(
+              (p) => p.environment === pos.environment && p.accountId === pos.accountId && p.brokerEpic === pos.brokerEpic && p.direction === oppositeDir && p.status === "OPEN"
+            ).map((p) => p.dealId)
+          );
+          const submitRes = await adapter.submitOrder(
+            pos.environment,
+            {
+              epic: pos.brokerEpic,
+              direction: oppositeDir,
+              size: closedSize,
+              orderType: "MARKET"
+            },
+            pos.accountId
+          );
+          outboxEntry.payload.dealReference = submitRes.dealReference;
+          const confirm = await adapter.getConfirmation(
+            pos.environment,
+            submitRes.dealReference,
+            4
+          );
+          if (confirm.dealStatus === "REJECTED") {
+            const rejectMsg = confirm.reason ?? confirm.status ?? "Broker rejected partial close order";
+            outboxEntry.status = "FAILED";
+            outboxEntry.lastError = rejectMsg;
+            outboxEntry.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+            pos.reconciliationStatus = "CONFIRMED";
+            pos.pendingCloseOutboxId = null;
+            this.store.save();
+            throw new Error(rejectMsg);
+          }
+          if (confirm.dealStatus !== "ACCEPTED") {
+            throw new Error(
+              `Partial close confirmation status "${confirm.dealStatus || "PENDING"}"; awaiting broker reconciliation`
+            );
+          }
+          if (typeof confirm.size === "number" && Number.isFinite(confirm.size) && confirm.size > 0) {
+            closedSize = confirm.size;
+          }
+          confirmLevel = confirm.level;
+          await this.reconcileBrokerState(pos.environment);
+          const updatedAfterBroker = this.store.state.positions.find(
+            (p) => p.positionId === positionId
+          );
+          const unexpectedOpposing = this.store.state.positions.find(
+            (p) => p.environment === pos.environment && p.accountId === pos.accountId && p.brokerEpic === pos.brokerEpic && p.direction === oppositeDir && p.status === "OPEN" && !sameEnvOppositeBefore.has(p.dealId)
+          );
+          const reducedActually = !updatedAfterBroker || updatedAfterBroker.status === "CLOSED" || updatedAfterBroker.size < sizeBefore - 1e-6;
+          if (unexpectedOpposing && !reducedActually) {
+            outboxEntry.status = "RECONCILIATION_REQUIRED";
+            outboxEntry.lastError = `Netting anomaly: opposing ${oppositeDir} leg (${unexpectedOpposing.dealId}) opened instead of reducing ${pos.dealId}`;
+            outboxEntry.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+            const currentPos = this.store.state.positions.find((p) => p.positionId === positionId);
+            if (currentPos) currentPos.reconciliationStatus = "RECONCILIATION_REQUIRED";
+            pos.reconciliationStatus = "RECONCILIATION_REQUIRED";
+            this.store.state.incidents.unshift({
+              incidentId: `inc-${crypto9.randomBytes(4).toString("hex")}`,
+              severity: "CRITICAL",
+              status: "OPEN",
+              environment: pos.environment,
+              title: `Partial Close Netting Anomaly: ${pos.brokerEpic} (${pos.dealId})`,
+              summary: outboxEntry.lastError,
+              blocksNewEntries: false,
+              owner: actor,
+              createdAt: (/* @__PURE__ */ new Date()).toISOString(),
+              resolvedAt: null
+            });
+            this.store.save();
+            throw new Error(outboxEntry.lastError);
+          }
+          if (updatedAfterBroker && updatedAfterBroker.status === "OPEN") {
+            const actualReduced = Number(Math.max(0, sizeBefore - updatedAfterBroker.size).toFixed(6));
+            if (actualReduced > 0) {
+              closedSize = actualReduced;
+            }
+          } else {
+            closedFull = true;
+          }
+        }
+        outboxEntry.status = "CONFIRMED";
+        outboxEntry.lastError = null;
+        outboxEntry.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+      } catch (err) {
+        if (outboxEntry.status !== "FAILED") {
+          const errMsg = err instanceof Error ? err.message : "Partial close dispatch error";
+          const alreadyLoggedAnomaly = outboxEntry.status === "RECONCILIATION_REQUIRED" && errMsg.startsWith("Netting anomaly");
+          outboxEntry.status = "RECONCILIATION_REQUIRED";
+          outboxEntry.lastError = errMsg;
+          outboxEntry.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+          const currentPos = this.store.state.positions.find((p) => p.positionId === positionId);
+          if (currentPos) currentPos.reconciliationStatus = "RECONCILIATION_REQUIRED";
+          pos.reconciliationStatus = "RECONCILIATION_REQUIRED";
+          if (!alreadyLoggedAnomaly) {
+            this.store.state.incidents.unshift({
+              incidentId: `inc-${crypto9.randomBytes(4).toString("hex")}`,
+              severity: "HIGH",
+              status: "OPEN",
+              environment: pos.environment,
+              title: `Partial Close Reconciliation Required: ${pos.brokerEpic} (${pos.dealId})`,
+              summary: outboxEntry.lastError,
+              blocksNewEntries: false,
+              owner: actor,
+              createdAt: (/* @__PURE__ */ new Date()).toISOString(),
+              resolvedAt: null
+            });
+          }
+          this.store.save();
+        }
+        throw err;
+      }
+      if (pos.environment === "PAPER") {
+        await this.reconcileBrokerState(pos.environment);
+        try {
+          const pRatio = closedSize / Math.max(sizeBefore, 1e-8);
+          const acc = this.resolveTargetAccount(pos.environment, pos.accountId);
+          const estMarginReleased = Number((pos.marginUsed * pRatio).toFixed(2));
+          const exitP = confirmLevel ?? pos.currentBid ?? pos.entryPrice;
+          const rate = getQuoteToAccountRate(
+            inst?.quoteCurrency ?? acc?.currency ?? "USD",
+            acc?.currency ?? "USD",
+            this.marketFeed.getAllQuotes("PAPER")
+          );
+          const legPnl = (pos.direction === "BUY" ? (exitP - pos.entryPrice) * closedSize * (inst?.spec.contractSize ?? 1) : (pos.entryPrice - exitP) * closedSize * (inst?.spec.contractSize ?? 1)) * rate;
+          postCloseSettlementBatch(this.store.state, {
+            environment: pos.environment,
+            accountId: pos.accountId,
+            dealId: pos.dealId,
+            positionId: pos.positionId,
+            brokerEpic: pos.brokerEpic,
+            releasedMarginUsd: estMarginReleased,
+            realizedPnlUsd: Number(legPnl.toFixed(2)),
+            currency: acc?.currency ?? "USD",
+            isPartial: true,
+            externalRefSuffix: `paper-${Date.now()}`
+          });
+        } catch {
+        }
+      } else if (typeof confirmLevel === "number" && Number.isFinite(confirmLevel)) {
+        const surviving = this.store.state.positions.find((p) => p.positionId === positionId);
+        if (surviving && surviving.status === "OPEN") {
+          const acc = this.resolveTargetAccount(pos.environment, pos.accountId);
+          const envQuotes = this.marketFeed.getAllQuotes(pos.environment);
+          const rate = getQuoteToAccountRate(
+            inst?.quoteCurrency ?? acc?.currency ?? "USD",
+            acc?.currency ?? "USD",
+            envQuotes
+          );
+          const legPnl = (surviving.direction === "BUY" ? (confirmLevel - surviving.entryPrice) * closedSize * (inst?.spec.contractSize ?? 1) : (surviving.entryPrice - confirmLevel) * closedSize * (inst?.spec.contractSize ?? 1)) * rate;
+          surviving.realizedPartialPnl = Number(
+            ((surviving.realizedPartialPnl ?? 0) + legPnl).toFixed(2)
+          );
+          surviving.partialCloseCount = (surviving.partialCloseCount ?? 0) + 1;
+          surviving.lastPartialCloseAt = (/* @__PURE__ */ new Date()).toISOString();
+          appendLedgerTransaction(this.store.state, {
+            externalRef: `oms-pclose-${pos.dealId}-${surviving.lastPartialCloseAt}`,
+            environment: pos.environment,
+            accountId: pos.accountId,
+            brokerEpic: pos.brokerEpic,
+            dealId: pos.dealId,
+            positionId: pos.positionId,
+            type: "PARTIAL_CLOSE",
+            size: closedSize,
+            price: confirmLevel,
+            grossAmount: Number(legPnl.toFixed(2)),
+            commission: 0,
+            financing: 0,
+            netAmount: Number(legPnl.toFixed(2)),
+            currency: acc?.currency ?? "USD",
+            executedAt: surviving.lastPartialCloseAt,
+            source: "CAPITAL_COM",
+            note: `Provisional partial close ${closedSize} ${pos.brokerEpic} @ ${confirmLevel}`
+          });
+          try {
+            const pRatio = closedSize / Math.max(sizeBefore, 1e-8);
+            postCloseSettlementBatch(this.store.state, {
+              environment: pos.environment,
+              accountId: pos.accountId,
+              dealId: pos.dealId,
+              positionId: pos.positionId,
+              brokerEpic: pos.brokerEpic,
+              releasedMarginUsd: Number((pos.marginUsed * pRatio).toFixed(2)),
+              realizedPnlUsd: Number(legPnl.toFixed(2)),
+              currency: acc?.currency ?? "USD",
+              isPartial: true,
+              externalRefSuffix: surviving.lastPartialCloseAt
+            });
+          } catch {
+          }
+        }
+      }
+      const updatedPos = this.store.state.positions.find((p) => p.positionId === positionId) ?? pos;
+      updatedPos.reconciliationStatus = "CONFIRMED";
+      updatedPos.pendingCloseOutboxId = null;
+      const resultClosedFull = closedFull || updatedPos.status === "CLOSED";
+      if (idempKey) {
+        if (!this.store.state.positionIdempotencyRecords) {
+          this.store.state.positionIdempotencyRecords = {};
+        }
+        this.store.state.positionIdempotencyRecords[idempKey] = {
+          positionId: updatedPos.positionId,
+          operation: "PARTIAL_CLOSE",
+          closedSize,
+          closedFull: resultClosedFull,
+          resolvedAt: (/* @__PURE__ */ new Date()).toISOString()
+        };
+      }
+      this.store.appendAudit({
+        actor,
+        domain: "OMS",
+        environment: pos.environment,
+        action: resultClosedFull ? "POSITION_CLOSED" : "POSITION_PARTIAL_CLOSED",
+        correlationId: pos.dealId,
+        summary: `Confirmed partial close ${closedSize} ${pos.brokerEpic} (${pos.direction}); remaining=${updatedPos.status === "CLOSED" ? 0 : updatedPos.size} on ${pos.environment}`
+      });
+      this.store.pushNotification({
+        category: "POSITION",
+        severity: "INFO",
+        environment: pos.environment,
+        title: `Partial Close: ${pos.brokerEpic}`,
+        message: `Closed ${closedSize} units on ${pos.environment} \xB7 Remaining ${updatedPos.status === "CLOSED" ? 0 : updatedPos.size}`
+      });
+      this.store.save();
+      return {
+        position: updatedPos,
+        closedSize,
+        closedFull: resultClosedFull
+      };
+    });
+    if (idempKey) {
+      const p = run();
+      this.inFlightPositionIdempotency.set(idempKey, p);
+      try {
+        return await p;
+      } finally {
+        this.inFlightPositionIdempotency.delete(idempKey);
+      }
     }
-    await this.reconcileBrokerState(pos.environment);
-    const updatedPos = this.store.state.positions.find((p) => p.positionId === positionId) ?? pos;
-    this.store.appendAudit({
-      actor,
-      domain: "OMS",
-      environment: pos.environment,
-      action: closedFull || updatedPos.status === "CLOSED" ? "POSITION_CLOSED" : "POSITION_PARTIAL_CLOSED",
-      correlationId: pos.dealId,
-      summary: `Partially closed ${closedSize} ${pos.brokerEpic} (${pos.direction}); remaining=${updatedPos.status === "CLOSED" ? 0 : updatedPos.size} on ${pos.environment}`
-    });
-    this.store.pushNotification({
-      category: "POSITION",
-      severity: "INFO",
-      environment: pos.environment,
-      title: `Partial Close: ${pos.brokerEpic}`,
-      message: `Closed ${closedSize} units on ${pos.environment} \xB7 Remaining ${updatedPos.status === "CLOSED" ? 0 : updatedPos.size}`
-    });
-    this.store.save();
-    return {
-      position: updatedPos,
-      closedSize,
-      closedFull: closedFull || updatedPos.status === "CLOSED"
-    };
+    return run();
   }
-  async amendPosition(positionId, stopLoss, takeProfit, actor) {
-    const pos = this.store.state.positions.find((p) => p.positionId === positionId);
-    if (!pos) throw new Error("Position not found");
-    if (pos.status !== "OPEN") {
-      throw new Error("Cannot amend a closed position");
-    }
-    const adapter = this.getAdapter(pos.environment);
-    if (!adapter.hasActiveSession(pos.environment)) {
-      throw new Error(`${pos.environment} session inactive \u2014 cannot amend position`);
-    }
-    const inst = this.store.state.instruments.find((i) => i.brokerEpic === pos.brokerEpic);
-    const quote = this.marketFeed.getQuote(pos.environment, pos.brokerEpic);
-    const markPrice = pos.direction === "BUY" ? quote?.bid ?? pos.currentBid : quote?.ask ?? pos.currentAsk;
-    if (stopLoss !== null && Number.isFinite(markPrice) && markPrice > 0) {
-      if (pos.direction === "BUY" && stopLoss >= markPrice) {
-        throw new Error(`BUY stopLoss (${stopLoss}) must remain below current bid (${markPrice})`);
+  async amendPosition(positionId, stopLoss, takeProfit, actor, options) {
+    const idempKey = options?.idempotencyKey;
+    if (idempKey) {
+      const existingRec = this.store.state.positionIdempotencyRecords?.[idempKey];
+      if (existingRec) {
+        const cachedPos = this.store.state.positions.find(
+          (p) => p.positionId === existingRec.positionId
+        );
+        if (cachedPos) return cachedPos;
       }
-      if (pos.direction === "SELL" && stopLoss <= markPrice) {
-        throw new Error(`SELL stopLoss (${stopLoss}) must remain above current ask (${markPrice})`);
-      }
+      const inFlight = this.inFlightPositionIdempotency.get(idempKey);
+      if (inFlight) return await inFlight;
     }
-    const roundedSl = this.roundToTick(stopLoss, inst?.spec.tickSize);
-    const roundedTp = this.roundToTick(takeProfit, inst?.spec.tickSize);
-    await adapter.amendPosition(
-      pos.environment,
-      pos.dealId,
-      roundedSl,
-      roundedTp,
-      pos.accountId
-    );
-    await this.reconcileBrokerState(pos.environment);
-    this.store.appendAudit({
-      actor,
-      domain: "OMS",
-      environment: pos.environment,
-      action: "POSITION_AMENDED",
-      correlationId: pos.dealId,
-      summary: `Amended ${pos.brokerEpic} SL=${roundedSl ?? "none"} TP=${roundedTp ?? "none"}`
+    const run = async () => this.withPositionLock(positionId, "AMEND_POSITION", async () => {
+      const pos = this.store.state.positions.find((p) => p.positionId === positionId);
+      if (!pos) throw new Error("Position not found");
+      if (pos.status !== "OPEN") {
+        throw new Error("Cannot amend a closed position");
+      }
+      if (pos.reconciliationStatus === "RECONCILIATION_REQUIRED" || pos.reconciliationStatus === "CLOSE_PENDING") {
+        throw new Error(
+          `Cannot amend position ${pos.dealId} while close reconciliation is pending`
+        );
+      }
+      const adapter = this.getAdapter(pos.environment);
+      if (!adapter.hasActiveSession(pos.environment)) {
+        throw new Error(`${pos.environment} session inactive \u2014 cannot amend position`);
+      }
+      const inst = this.store.state.instruments.find((i) => i.brokerEpic === pos.brokerEpic);
+      const quote = this.marketFeed.getQuote(pos.environment, pos.brokerEpic);
+      const markPrice = pos.direction === "BUY" ? quote?.bid ?? pos.currentBid : quote?.ask ?? pos.currentAsk;
+      if (stopLoss !== null && Number.isFinite(markPrice) && markPrice > 0) {
+        if (pos.direction === "BUY" && stopLoss >= markPrice) {
+          throw new Error(`BUY stopLoss (${stopLoss}) must remain below current bid (${markPrice})`);
+        }
+        if (pos.direction === "SELL" && stopLoss <= markPrice) {
+          throw new Error(`SELL stopLoss (${stopLoss}) must remain above current ask (${markPrice})`);
+        }
+      }
+      const roundedSl = this.roundToTick(stopLoss, inst?.spec.tickSize);
+      const roundedTp = this.roundToTick(takeProfit, inst?.spec.tickSize);
+      if (options?.preventLoosening && pos.stopLoss !== null && Number.isFinite(pos.stopLoss)) {
+        if (roundedSl === null) {
+          throw new Error(
+            `Protective SL removal blocked for ${pos.brokerEpic}: existing stopLoss ${pos.stopLoss} cannot be cleared automatically`
+          );
+        }
+        if (pos.direction === "BUY" && roundedSl < pos.stopLoss - 1e-9) {
+          throw new Error(
+            `Protective SL loosening blocked for BUY ${pos.brokerEpic}: cannot lower SL from ${pos.stopLoss} to ${roundedSl}`
+          );
+        }
+        if (pos.direction === "SELL" && roundedSl > pos.stopLoss + 1e-9) {
+          throw new Error(
+            `Protective SL loosening blocked for SELL ${pos.brokerEpic}: cannot raise SL from ${pos.stopLoss} to ${roundedSl}`
+          );
+        }
+      }
+      await adapter.amendPosition(
+        pos.environment,
+        pos.dealId,
+        roundedSl,
+        roundedTp,
+        pos.accountId
+      );
+      await this.reconcileBrokerState(pos.environment);
+      if (idempKey) {
+        if (!this.store.state.positionIdempotencyRecords) {
+          this.store.state.positionIdempotencyRecords = {};
+        }
+        this.store.state.positionIdempotencyRecords[idempKey] = {
+          positionId: pos.positionId,
+          operation: "AMEND",
+          resolvedAt: (/* @__PURE__ */ new Date()).toISOString()
+        };
+      }
+      this.store.appendAudit({
+        actor,
+        domain: "OMS",
+        environment: pos.environment,
+        action: "POSITION_AMENDED",
+        correlationId: pos.dealId,
+        summary: `Amended ${pos.brokerEpic} SL=${roundedSl ?? "none"} TP=${roundedTp ?? "none"}`
+      });
+      this.store.save();
+      return this.store.state.positions.find((p) => p.positionId === positionId) ?? pos;
     });
-    this.store.save();
-    return this.store.state.positions.find((p) => p.positionId === positionId) ?? pos;
+    if (idempKey) {
+      const p = run();
+      this.inFlightPositionIdempotency.set(idempKey, p);
+      try {
+        return await p;
+      } finally {
+        this.inFlightPositionIdempotency.delete(idempKey);
+      }
+    }
+    return run();
   }
   async cancelWorkingOrder(commandId, actor) {
     const cmd = this.store.state.orders.find((o) => o.commandId === commandId);
@@ -7181,6 +10012,7 @@ var RiskAndOmsEngine = class {
       netNotionalUsd += signedNotional;
       const candles = this.marketFeed.getCandles(environment, pos.brokerEpic, "DAY", 864e5) ?? this.marketFeed.getCandles(environment, pos.brokerEpic, "HOUR_4", 864e5) ?? this.marketFeed.getCandles(environment, pos.brokerEpic, "HOUR", 864e5) ?? this.marketFeed.getCandles(environment, pos.brokerEpic, "MINUTE_15", 864e5) ?? (environment === "PAPER" ? this.marketFeed.getCandles("DEMO", pos.brokerEpic, "HOUR", 864e5) ?? this.marketFeed.getCandles("DEMO", pos.brokerEpic, "MINUTE_15", 864e5) : null);
       const returns = [];
+      const returnsByTs = /* @__PURE__ */ new Map();
       let dailyVol = priorDailyVolByAsset[inst?.assetClass ?? "COMMODITY"] ?? 0.014;
       let usedFallbackVol = true;
       if (candles && candles.length >= 20) {
@@ -7190,8 +10022,11 @@ var RiskAndOmsEngine = class {
         for (let i = 1; i < sorted.length; i++) {
           const prev = sorted[i - 1].closeBid;
           const cur = sorted[i].closeBid;
-          if (prev > 0 && cur > 0) {
-            returns.push(Math.log(cur / prev));
+          const tsMs = Date.parse(sorted[i].timestamp);
+          if (prev > 0 && cur > 0 && Number.isFinite(tsMs)) {
+            const logRet = Math.log(cur / prev);
+            returns.push(logRet);
+            returnsByTs.set(tsMs, logRet);
           }
         }
         if (returns.length >= 15) {
@@ -7213,6 +10048,7 @@ var RiskAndOmsEngine = class {
         absNotional,
         dailyVol,
         returns,
+        returnsByTs,
         usedFallbackVol
       });
     }
@@ -7221,28 +10057,42 @@ var RiskAndOmsEngine = class {
       0
     );
     let portfolioVarianceUsd2 = 0;
+    let unalignedPairCount = 0;
     for (let i = 0; i < posSeriesList.length; i++) {
       for (let j = 0; j < posSeriesList.length; j++) {
         const a = posSeriesList[i];
         const b = posSeriesList[j];
         let corr = i === j ? 1 : 0.35;
-        if (i !== j && a.returns.length >= 15 && b.returns.length >= 15) {
-          const n = Math.min(a.returns.length, b.returns.length);
-          const ra = a.returns.slice(-n);
-          const rb = b.returns.slice(-n);
-          const ma = ra.reduce((s, x) => s + x, 0) / n;
-          const mb = rb.reduce((s, x) => s + x, 0) / n;
-          let cov = 0;
-          let va = 0;
-          let vb = 0;
-          for (let k = 0; k < n; k++) {
-            cov += (ra[k] - ma) * (rb[k] - mb);
-            va += (ra[k] - ma) ** 2;
-            vb += (rb[k] - mb) ** 2;
+        if (i !== j && a.returnsByTs.size >= 15 && b.returnsByTs.size >= 15) {
+          const ra = [];
+          const rb = [];
+          for (const [tsMs, valA] of a.returnsByTs.entries()) {
+            const valB = b.returnsByTs.get(tsMs);
+            if (typeof valB === "number") {
+              ra.push(valA);
+              rb.push(valB);
+            }
           }
-          if (va > 0 && vb > 0) {
-            corr = Math.max(-1, Math.min(1, cov / Math.sqrt(va * vb)));
+          if (ra.length >= 15) {
+            const n = ra.length;
+            const ma = ra.reduce((s, x) => s + x, 0) / n;
+            const mb = rb.reduce((s, x) => s + x, 0) / n;
+            let cov = 0;
+            let va = 0;
+            let vb = 0;
+            for (let k = 0; k < n; k++) {
+              cov += (ra[k] - ma) * (rb[k] - mb);
+              va += (ra[k] - ma) ** 2;
+              vb += (rb[k] - mb) ** 2;
+            }
+            if (va > 0 && vb > 0) {
+              corr = Math.max(-1, Math.min(1, cov / Math.sqrt(va * vb)));
+            }
+          } else if (i < j) {
+            unalignedPairCount++;
           }
+        } else if (i < j) {
+          unalignedPairCount++;
         }
         portfolioVarianceUsd2 += a.signedNotional * a.dailyVol * b.signedNotional * b.dailyVol * corr;
       }
@@ -7253,26 +10103,40 @@ var RiskAndOmsEngine = class {
     let historicalVar95Usd = parametricVar95Usd;
     let historicalVar99Usd = parametricVar99Usd;
     let expectedShortfall95Usd = Number((portfolioDailyStdUsd * 2.0627).toFixed(2));
-    const withHistory = posSeriesList.filter((ps) => ps.returns.length >= 20);
+    const withHistory = posSeriesList.filter((ps) => ps.returnsByTs.size >= 20);
+    let alignedCommonCount = 0;
     if (withHistory.length === posSeriesList.length && withHistory.length > 0) {
-      const n = Math.min(...withHistory.map((ps) => ps.returns.length));
-      const pnlSamples = [];
-      for (let k = 0; k < n; k++) {
-        let dayPnl = 0;
-        for (const ps of withHistory) {
-          const r = ps.returns[ps.returns.length - n + k];
-          dayPnl += ps.signedNotional * r * (ps.dailyVol / Math.max(1e-6, Math.sqrt(ps.returns.reduce((acc2, x) => acc2 + x * x, 0) / ps.returns.length)));
+      const firstKeys = Array.from(withHistory[0].returnsByTs.keys()).sort((a, b) => a - b);
+      const commonTs = firstKeys.filter(
+        (ts) => withHistory.every((ps) => ps.returnsByTs.has(ts))
+      );
+      alignedCommonCount = commonTs.length;
+      if (commonTs.length >= 20) {
+        const pnlSamples = [];
+        const scaleFactors = withHistory.map((ps) => {
+          const rms = Math.sqrt(
+            ps.returns.reduce((acc2, x) => acc2 + x * x, 0) / Math.max(1, ps.returns.length)
+          );
+          return ps.dailyVol / Math.max(1e-6, rms);
+        });
+        for (const ts of commonTs) {
+          let dayPnl = 0;
+          for (let idx = 0; idx < withHistory.length; idx++) {
+            const ps = withHistory[idx];
+            const r = ps.returnsByTs.get(ts);
+            dayPnl += ps.signedNotional * r * scaleFactors[idx];
+          }
+          pnlSamples.push(dayPnl);
         }
-        pnlSamples.push(dayPnl);
+        const losses = pnlSamples.map((p) => -p).sort((a, b) => b - a);
+        const idx95 = Math.min(losses.length - 1, Math.max(0, Math.floor(losses.length * 0.05)));
+        const idx99 = Math.min(losses.length - 1, Math.max(0, Math.floor(losses.length * 0.01)));
+        historicalVar95Usd = Number(Math.max(0, losses[idx95]).toFixed(2));
+        historicalVar99Usd = Number(Math.max(historicalVar95Usd, losses[idx99]).toFixed(2));
+        const tailSlice = losses.slice(0, Math.max(1, idx95 + 1));
+        const cvar = tailSlice.reduce((s, x) => s + x, 0) / tailSlice.length;
+        expectedShortfall95Usd = Number(Math.max(historicalVar95Usd, cvar).toFixed(2));
       }
-      const losses = pnlSamples.map((p) => -p).sort((a, b) => b - a);
-      const idx95 = Math.min(losses.length - 1, Math.max(0, Math.floor(losses.length * 0.05)));
-      const idx99 = Math.min(losses.length - 1, Math.max(0, Math.floor(losses.length * 0.01)));
-      historicalVar95Usd = Number(Math.max(0, losses[idx95]).toFixed(2));
-      historicalVar99Usd = Number(Math.max(historicalVar95Usd, losses[idx99]).toFixed(2));
-      const tailSlice = losses.slice(0, Math.max(1, idx95 + 1));
-      const cvar = tailSlice.reduce((s, x) => s + x, 0) / tailSlice.length;
-      expectedShortfall95Usd = Number(Math.max(historicalVar95Usd, cvar).toFixed(2));
     }
     const breakdown = posSeriesList.map((ps) => {
       const standaloneVar = ps.absNotional * ps.dailyVol * 1.64485;
@@ -7309,13 +10173,187 @@ var RiskAndOmsEngine = class {
       diversificationBenefitPct,
       openPositionCount: openPositions.length,
       positions: breakdown,
-      dataCoverageNote: fallbackCount === 0 ? `Computed from live candle return series across all ${openPositions.length} open position(s).` : `${openPositions.length - fallbackCount}/${openPositions.length} position(s) used live candles; ${fallbackCount} used conservative asset-class volatility prior until 20+ bars load.`
+      dataCoverageNote: fallbackCount === 0 && unalignedPairCount === 0 ? `Computed from timestamp-aligned candle returns (${alignedCommonCount} common bars) across ${openPositions.length} open position(s).` : `${openPositions.length - fallbackCount}/${openPositions.length} position(s) used live candles (${unalignedPairCount} unaligned pair(s) used 0.35 prior); ${fallbackCount} used asset-class volatility prior until 20+ bars load.`
     };
+  }
+  /**
+   * Computes deterministic QuickCalc order ticket sizing preview before submitting to RiskWarden.
+   */
+  computeQuickCalcPreview(params) {
+    const inst = this.store.state.instruments.find(
+      (i) => i.brokerEpic === params.epic || i.instrumentId === params.epic
+    );
+    const acc = this.resolveTargetAccount(params.environment, params.accountId) ?? this.store.state.accounts.find((a) => a.environment === params.environment);
+    const quote = this.marketFeed.getQuote(params.environment, inst?.brokerEpic ?? params.epic);
+    const entryPrice = params.entryPrice && params.entryPrice > 0 ? params.entryPrice : params.direction === "BUY" ? quote?.ask ?? quote?.bid ?? 0 : quote?.bid ?? quote?.ask ?? 0;
+    const warnings = [];
+    if (!inst) {
+      warnings.push(`Instrument ${params.epic} not loaded in market discovery.`);
+    }
+    if (!quote || quote.quality !== "VALID") {
+      warnings.push(`Live ${params.environment} quote unavailable or stale.`);
+    }
+    const equity = Math.max(0, acc?.equity ?? 1e5);
+    const riskAmountUsd = params.riskMode === "PCT" ? Number((equity * Math.max(0, params.riskValue) / 100).toFixed(2)) : Number(Math.max(0, params.riskValue).toFixed(2));
+    const stopDistancePrice = Math.abs(entryPrice - params.stopLoss);
+    const tpDistancePrice = Math.abs(params.takeProfit - entryPrice);
+    const epicKey = inst?.brokerEpic ?? params.epic;
+    const stopDistancePips = calculatePipsBetweenPrices(
+      epicKey,
+      entryPrice,
+      params.stopLoss,
+      params.direction === "BUY" ? "SELL" : "BUY"
+    );
+    const rewardToRisk = stopDistancePrice > 0 ? Number((tpDistancePrice / stopDistancePrice).toFixed(2)) : 0;
+    const contractSize = inst?.spec.contractSize ?? 1;
+    const envQuotes = this.marketFeed.getAllQuotes(params.environment);
+    const fx = getQuoteToAccountRate(inst?.quoteCurrency ?? "USD", acc?.currency ?? "USD", envQuotes);
+    const riskPerUnit = stopDistancePrice * contractSize * fx;
+    const minDeal = inst?.spec.minDealSize ?? 0.01;
+    const maxDeal = inst?.spec.maxDealSize ?? 500;
+    const step = inst?.spec.sizeIncrement || minDeal || 0.01;
+    let calculatedSize = 0;
+    if (riskPerUnit > 0 && riskAmountUsd > 0) {
+      const raw = riskAmountUsd / riskPerUnit;
+      const floored = Math.floor(raw / step) * step;
+      const decimals = step.toString().includes(".") ? Math.min(6, step.toString().split(".")[1].length) : 0;
+      calculatedSize = Number(Math.max(0, Math.min(maxDeal, floored)).toFixed(decimals));
+    }
+    const withinBrokerBounds = calculatedSize >= minDeal && calculatedSize <= maxDeal && stopDistancePrice > 0;
+    if (calculatedSize > 0 && calculatedSize < minDeal) {
+      warnings.push(
+        `Calculated size ${calculatedSize} is below broker minimum ${minDeal}; widen stop or increase risk budget.`
+      );
+    }
+    if (stopDistancePrice <= 0) {
+      warnings.push("Stop-loss distance must be strictly greater than zero.");
+    }
+    if (params.direction === "BUY" && params.stopLoss >= entryPrice || params.direction === "SELL" && params.stopLoss <= entryPrice) {
+      warnings.push(`Stop-loss (${params.stopLoss}) is on the wrong side of ${params.direction} entry (${entryPrice}).`);
+    }
+    const lev = inst ? resolveInstrumentLeverage(inst, this.store.state.leverageMargin) : { effectiveMarginFactor: 5e-3 };
+    const estimatedMarginUsd = Number(
+      (entryPrice * calculatedSize * contractSize * fx * lev.effectiveMarginFactor).toFixed(2)
+    );
+    const pipUnit = epicKey.includes("JPY") ? 0.01 : epicKey.includes("OIL") ? 0.01 : 1e-4;
+    const pipValuePerLotUsd = Number((pipUnit * contractSize * fx).toFixed(4));
+    return {
+      epic: epicKey,
+      environment: params.environment,
+      direction: params.direction,
+      entryPrice: Number(entryPrice.toFixed(5)),
+      stopLoss: params.stopLoss,
+      takeProfit: params.takeProfit,
+      riskMode: params.riskMode,
+      riskValue: params.riskValue,
+      riskAmountUsd,
+      stopDistancePrice: Number(stopDistancePrice.toFixed(5)),
+      stopDistancePips: Number(Math.abs(stopDistancePips).toFixed(1)),
+      rewardToRisk,
+      calculatedSize,
+      estimatedMarginUsd,
+      pipValuePerLotUsd,
+      withinBrokerBounds,
+      warnings
+    };
+  }
+  /**
+   * Executes a balanced Double-Entry Demo/Paper account replenishment batch.
+   * Refuses LIVE accounts to protect real capital accounting integrity.
+   */
+  postDemoTopUp(params) {
+    if (params.environment === "LIVE") {
+      throw new Error("Demo top-up cannot be applied to LIVE brokerage accounts.");
+    }
+    if (!Number.isFinite(params.amountUsd) || params.amountUsd <= 0 || params.amountUsd > 1e7) {
+      throw new Error("Top-up amount must be between $0.01 and $10,000,000.");
+    }
+    const cleanAmount = Number(params.amountUsd.toFixed(2));
+    if (params.environment === "PAPER") {
+      const cashRes = this.paperAdapter.applyCashflow(
+        "DEPOSIT",
+        cleanAmount,
+        params.note ?? `Paper top-up ($${cleanAmount.toFixed(2)}) by ${params.actor}`
+      );
+      const batch2 = postDemoTopUpBatch(this.store.state, {
+        accountId: cashRes.account.accountId,
+        environment: "PAPER",
+        amountUsd: cleanAmount,
+        currency: cashRes.account.currency,
+        actor: params.actor
+      });
+      this.store.appendAudit({
+        actor: params.actor,
+        domain: "OMS",
+        environment: "PAPER",
+        action: "DEMO_TOPUP_POSTED",
+        correlationId: batch2.batchId,
+        summary: `Posted balanced Paper Top-Up $${cleanAmount.toFixed(2)} (GL ${batch2.batchId})`
+      });
+      this.store.save();
+      return { account: cashRes.account, batch: batch2 };
+    }
+    const demoAcc = this.store.state.accounts.find((a) => a.environment === "DEMO");
+    if (!demoAcc) {
+      throw new Error("DEMO account not initialized.");
+    }
+    const targetSubId = params.accountId ?? demoAcc.accountId;
+    demoAcc.balance = Number((demoAcc.balance + cleanAmount).toFixed(2));
+    demoAcc.equity = Number((demoAcc.equity + cleanAmount).toFixed(2));
+    demoAcc.availableMargin = Number((demoAcc.availableMargin + cleanAmount).toFixed(2));
+    demoAcc.peakEquity = Math.max(demoAcc.peakEquity, demoAcc.equity);
+    if (demoAcc.subAccounts) {
+      const sub = demoAcc.subAccounts.find((s) => s.accountId === targetSubId) ?? demoAcc.subAccounts[0];
+      if (sub) {
+        sub.balance = Number((sub.balance + cleanAmount).toFixed(2));
+        sub.deposit = Number((sub.deposit + cleanAmount).toFixed(2));
+        sub.available = Number((sub.available + cleanAmount).toFixed(2));
+        sub.equity = Number(((sub.equity ?? sub.balance) + cleanAmount).toFixed(2));
+      }
+    }
+    appendLedgerTransaction(this.store.state, {
+      externalRef: `demo-topup-${targetSubId}-${Date.now()}`,
+      environment: "DEMO",
+      accountId: targetSubId,
+      type: "DEPOSIT",
+      grossAmount: cleanAmount,
+      commission: 0,
+      financing: 0,
+      netAmount: cleanAmount,
+      currency: demoAcc.currency,
+      executedAt: (/* @__PURE__ */ new Date()).toISOString(),
+      source: "OWNER_CASHFLOW",
+      note: params.note ?? `Demo Capital Top-Up ($${cleanAmount.toFixed(2)})`
+    });
+    const batch = postDemoTopUpBatch(this.store.state, {
+      accountId: targetSubId,
+      environment: "DEMO",
+      amountUsd: cleanAmount,
+      currency: demoAcc.currency,
+      actor: params.actor
+    });
+    this.store.appendAudit({
+      actor: params.actor,
+      domain: "OMS",
+      environment: "DEMO",
+      action: "DEMO_TOPUP_POSTED",
+      correlationId: batch.batchId,
+      summary: `Posted balanced Demo Top-Up $${cleanAmount.toFixed(2)} (GL ${batch.batchId})`
+    });
+    this.store.pushNotification({
+      category: "SYSTEM",
+      severity: "INFO",
+      environment: "DEMO",
+      title: "Demo Capital Replenished",
+      message: `Added +$${cleanAmount.toFixed(2)} to ${demoAcc.accountName} (GL Batch ${batch.batchId}).`
+    });
+    this.store.save();
+    return { account: demoAcc, batch };
   }
 };
 
 // server/security.ts
-import crypto8 from "crypto";
+import crypto10 from "crypto";
 import fs from "fs";
 import path from "path";
 var DATA_DIR = path.resolve(process.cwd(), ".data");
@@ -7336,26 +10374,26 @@ function getSessionSecret() {
       return cachedSessionSecret;
     }
   }
-  const generated = crypto8.randomBytes(32).toString("hex");
+  const generated = crypto10.randomBytes(32).toString("hex");
   fs.writeFileSync(SESSION_KEY_FILE, generated, { mode: 384 });
   cachedSessionSecret = generated;
   return cachedSessionSecret;
 }
 function hashPasscode(passcode, saltHex) {
-  const salt = saltHex ?? crypto8.randomBytes(16).toString("hex");
-  const derived = crypto8.scryptSync(passcode, salt, 64).toString("hex");
+  const salt = saltHex ?? crypto10.randomBytes(16).toString("hex");
+  const derived = crypto10.scryptSync(passcode, salt, 64).toString("hex");
   return `${salt}:${derived}`;
 }
 function verifyPasscode(passcode, storedHash) {
   const [salt, expectedHex] = storedHash.split(":");
   if (!salt || !expectedHex) return false;
-  const actualBuf = crypto8.scryptSync(passcode, salt, 64);
+  const actualBuf = crypto10.scryptSync(passcode, salt, 64);
   const expectedBuf = Buffer.from(expectedHex, "hex");
   if (actualBuf.length !== expectedBuf.length) return false;
-  return crypto8.timingSafeEqual(actualBuf, expectedBuf);
+  return crypto10.timingSafeEqual(actualBuf, expectedBuf);
 }
 function signSessionToken(sessionId, secret = getSessionSecret()) {
-  const sig = crypto8.createHmac("sha256", secret).update(sessionId).digest("hex");
+  const sig = crypto10.createHmac("sha256", secret).update(sessionId).digest("hex");
   return `${sessionId}.${sig}`;
 }
 function verifySessionSignature(token, secret = getSessionSecret()) {
@@ -7364,10 +10402,10 @@ function verifySessionSignature(token, secret = getSessionSecret()) {
   if (parts.length !== 2) return null;
   const [sessionId, sig] = parts;
   if (!sessionId || !sig || !/^[0-9a-f]+$/i.test(sig)) return null;
-  const expectedSig = crypto8.createHmac("sha256", secret).update(sessionId).digest("hex");
+  const expectedSig = crypto10.createHmac("sha256", secret).update(sessionId).digest("hex");
   const a = Buffer.from(sig, "hex");
   const b = Buffer.from(expectedSig, "hex");
-  if (a.length !== b.length || !crypto8.timingSafeEqual(a, b)) return null;
+  if (a.length !== b.length || !crypto10.timingSafeEqual(a, b)) return null;
   return sessionId;
 }
 var PersistentSessionManager = class {
@@ -7384,7 +10422,7 @@ var PersistentSessionManager = class {
   }
   issueSession(params) {
     this.pruneExpired();
-    const sessionId = `sess-${crypto8.randomBytes(8).toString("hex")}`;
+    const sessionId = `sess-${crypto10.randomBytes(8).toString("hex")}`;
     const nowIso = (/* @__PURE__ */ new Date()).toISOString();
     const ttlMs = params.ttlMs ?? 12 * 36e5;
     const session = {
@@ -7449,7 +10487,7 @@ function computeAuditHash(event, prevHash) {
     summary: event.summary,
     prevHash
   });
-  return crypto8.createHash("sha256").update(canonical).digest("hex");
+  return crypto10.createHash("sha256").update(canonical).digest("hex");
 }
 function verifyAuditChain(eventsOldestFirst) {
   let prevHash = "GENESIS";
@@ -7499,13 +10537,1729 @@ function createRateLimiter(options) {
   };
 }
 
-// server/store.ts
-import crypto10 from "crypto";
+// server/skillRepository.ts
+import { GoogleGenAI as GoogleGenAI2, ThinkingLevel as ThinkingLevel2, Type as Type2 } from "@google/genai";
 import fs2 from "fs";
 import path2 from "path";
+import { z as z2 } from "zod";
+var SKILL_ID_REGEX = /^[a-z0-9_-]{1,64}$/i;
+var geminiSkillDecisionSchema = z2.object({
+  skill_id: z2.string().optional(),
+  symbol: z2.string().optional(),
+  wave_direction: z2.enum(["GO_LONG", "RETURN_SHORT", "WAIT"]).default("WAIT"),
+  action: z2.enum(["BUY", "SELL", "FLIP_TO_BUY", "FLIP_TO_SELL", "HOLD"]).default("HOLD"),
+  lot_mode: z2.enum(["FIXED_MIN_LOT", "COMPOUNDING"]).optional(),
+  confidence_score: z2.number().min(0).max(100).default(0),
+  levels: z2.object({
+    entry_price: z2.number().optional().default(0),
+    stop_loss: z2.number().optional().default(0),
+    take_profit: z2.number().optional().default(0),
+    expected_pips: z2.number().optional().default(0),
+    sl_pips: z2.number().optional().default(0)
+  }).default({ entry_price: 0, stop_loss: 0, take_profit: 0, expected_pips: 0, sl_pips: 0 }),
+  rationale: z2.string().min(1).optional(),
+  reasoning_ar: z2.string().min(1).optional()
+});
+var LOOKAHEAD_RULES = [
+  {
+    pattern: /\bfuture\s+(bar|candle|close|high|low|price)\b/i,
+    reason: "References future candle/bar price data."
+  },
+  {
+    pattern: /\bnext\s+(bar|candle|open|close)\b/i,
+    reason: "References next candle/bar outcomes prior to close."
+  },
+  {
+    pattern: /\b(shift\s*\(\s*-|iloc\s*\[\s*[a-z0-9_]+\s*\+\s*1\s*\]|candles\s*\[\s*i\s*\+\s*1\s*\])/i,
+    reason: "Contains forward-indexing offset (t+1 lookahead bias)."
+  },
+  {
+    pattern: /\b(tomorrow'?s\s+close|before\s+bar\s+closes?\s+use\s+high|lookahead)\b/i,
+    reason: "Explicit lookahead clause detected in skill specification."
+  }
+];
+function validateSkillNoLookahead(content) {
+  const issues = [];
+  for (const rule of LOOKAHEAD_RULES) {
+    if (rule.pattern.test(content)) {
+      issues.push(rule.reason);
+    }
+  }
+  return {
+    passed: issues.length === 0,
+    issues
+  };
+}
+function parseNumberField(content, regex, fallback) {
+  const match = content.match(regex);
+  if (!match) return fallback;
+  const parsed = Number(match[1]);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+}
+function parseSkillMetadata(skillId, content, updatedAt, autonomyOverride) {
+  const titleMatch = content.match(/^#\s*Skill Profile:\s*(.+)$/im);
+  const title = titleMatch ? titleMatch[1].trim() : skillId;
+  const targetMatch = content.match(/\*\*Target Asset:\*\*.*?`([^`]+)`/i);
+  const targetAsset = targetMatch ? targetMatch[1].trim().toUpperCase() : skillId.includes("usoil") ? "OIL_CRUDE" : "GOLD";
+  const lotMode = content.includes("FIXED_MIN_LOT") || skillId.includes("pingpong") ? "FIXED_MIN_LOT" : "COMPOUNDING";
+  const maxDailyTrades = Math.round(
+    parseNumberField(
+      content,
+      /\*\*Max Daily Trades:\*\*\s*`?(\d+)`?/i,
+      skillId === "usoil_pingpong" ? 50 : skillId === "multi_sniper" ? 6 : 20
+    )
+  );
+  const horizonMatch = content.match(/\*\*Horizon:\*\*\s*`?(SCALP|INTRADAY|SWING)`?/i);
+  const horizon = horizonMatch ? horizonMatch[1].toUpperCase() : skillId === "usoil_pingpong" ? "SCALP" : skillId === "multi_sniper" ? "INTRADAY" : "SWING";
+  const autonomyMatch = content.match(
+    /\*\*Autonomy Mode:\*\*\s*`?(OFF|SHADOW|CO_PILOT|AUTO)`?/i
+  );
+  const parsedAutonomy = autonomyMatch ? autonomyMatch[1].toUpperCase() : skillId === "usoil_pingpong" ? "AUTO" : "CO_PILOT";
+  const antiLookahead = validateSkillNoLookahead(content);
+  const quarantined = !antiLookahead.passed;
+  const quarantineReason = quarantined ? `Quarantined by Static Anti-Lookahead Validator: ${antiLookahead.issues.join("; ")}` : null;
+  const effectiveAutonomy = quarantined ? "OFF" : autonomyOverride ?? parsedAutonomy;
+  const maxSpreadPips = parseNumberField(
+    content,
+    /Max Spread[^0-9]*([0-9]+(?:\.[0-9]+)?)/i,
+    skillId === "usoil_pingpong" ? 5.5 : 6
+  );
+  const breakEvenPips = parseNumberField(
+    content,
+    /Break-Even[^0-9]*([0-9]+(?:\.[0-9]+)?)/i,
+    skillId === "usoil_pingpong" ? 10 : 18
+  );
+  const riskPerTradePct = parseNumberField(
+    content,
+    /Risk Per Trade[^0-9]*([0-9]+(?:\.[0-9]+)?)/i,
+    lotMode === "FIXED_MIN_LOT" ? 0.5 : 1
+  );
+  const timeExitMinutes = parseNumberField(
+    content,
+    /Time Exit[^0-9]*([0-9]+(?:\.[0-9]+)?)/i,
+    skillId === "usoil_pingpong" ? 20 : 120
+  );
+  return {
+    skillId,
+    title,
+    targetAsset,
+    lotMode,
+    maxDailyTrades,
+    autonomyMode: effectiveAutonomy,
+    horizon,
+    quarantined,
+    quarantineReason,
+    antiLookaheadPassed: antiLookahead.passed,
+    antiLookaheadIssues: antiLookahead.issues,
+    parameters: {
+      maxSpreadPips,
+      breakEvenPips,
+      riskPerTradePct,
+      timeExitMinutes
+    },
+    updatedAt,
+    content
+  };
+}
+var SkillRepository = class {
+  constructor(skillsDir) {
+    this.baseDir = path2.resolve(skillsDir ?? path2.join(process.cwd(), "server", "skills"));
+    if (!fs2.existsSync(this.baseDir)) {
+      fs2.mkdirSync(this.baseDir, { recursive: true });
+    }
+  }
+  resolveSafePath(skillId) {
+    const clean = skillId.trim();
+    if (!SKILL_ID_REGEX.test(clean)) {
+      throw new Error(
+        "Invalid skill identifier: allowed characters are letters, numbers, _ and -"
+      );
+    }
+    const resolved = path2.resolve(this.baseDir, `${clean}.md`);
+    if (!resolved.startsWith(this.baseDir + path2.sep)) {
+      throw new Error("Path traversal blocked while resolving skill file");
+    }
+    return resolved;
+  }
+  listSkills(autonomyOverrides) {
+    if (!fs2.existsSync(this.baseDir)) return [];
+    const entries = fs2.readdirSync(this.baseDir, { withFileTypes: true });
+    const result = [];
+    for (const entry of entries) {
+      if (!entry.isFile() || !entry.name.endsWith(".md")) continue;
+      const skillId = entry.name.slice(0, -3);
+      if (!SKILL_ID_REGEX.test(skillId)) continue;
+      const filePath = this.resolveSafePath(skillId);
+      const stat = fs2.statSync(filePath);
+      const content = fs2.readFileSync(filePath, "utf8");
+      result.push(
+        parseSkillMetadata(
+          skillId,
+          content,
+          stat.mtime.toISOString(),
+          autonomyOverrides?.[skillId]
+        )
+      );
+    }
+    return result.sort((a, b) => a.skillId.localeCompare(b.skillId));
+  }
+  getSkill(skillId, autonomyOverride) {
+    const filePath = this.resolveSafePath(skillId);
+    if (!fs2.existsSync(filePath)) {
+      throw new Error(`Skill file not found: ${skillId}.md`);
+    }
+    const stat = fs2.statSync(filePath);
+    const content = fs2.readFileSync(filePath, "utf8");
+    return parseSkillMetadata(skillId.trim(), content, stat.mtime.toISOString(), autonomyOverride);
+  }
+  saveSkill(skillId, content) {
+    const filePath = this.resolveSafePath(skillId);
+    const tmp = `${filePath}.tmp`;
+    fs2.writeFileSync(tmp, content, "utf8");
+    fs2.renameSync(tmp, filePath);
+    return this.getSkill(skillId);
+  }
+};
+var LocalAIGatekeeper = class {
+  constructor(minCallIntervalSec = 60, proximityThreshold = 0.06) {
+    this.minCallIntervalSec = minCallIntervalSec;
+    this.proximityThreshold = proximityThreshold;
+    this.lastAiCallTimeMs = 0;
+    this.fallbackUntilMs = 0;
+  }
+  isFallbackActive(nowMs = Date.now()) {
+    return nowMs < this.fallbackUntilMs;
+  }
+  getFallbackUntilMs() {
+    return this.fallbackUntilMs;
+  }
+  triggerFallback(durationSeconds = 3600, nowMs = Date.now()) {
+    this.fallbackUntilMs = nowMs + durationSeconds * 1e3;
+    return this.fallbackUntilMs;
+  }
+  resetCooldownForTests() {
+    this.lastAiCallTimeMs = 0;
+    this.fallbackUntilMs = 0;
+  }
+  shouldCallAi(context, maxSpreadPips = context.maxSpreadPips || 5.5, nowMs = Date.now()) {
+    if (this.isFallbackActive(nowMs)) {
+      const minsLeft = Math.max(1, Math.ceil((this.fallbackUntilMs - nowMs) / 6e4));
+      return {
+        allowed: false,
+        reason: `Local Fallback active (${minsLeft}m remaining) \u2014 routing via ATIE Deterministic Quant.`
+      };
+    }
+    if (this.lastAiCallTimeMs > 0) {
+      const elapsedSec = (nowMs - this.lastAiCallTimeMs) / 1e3;
+      if (elapsedSec < this.minCallIntervalSec) {
+        const remaining = Math.max(1, Math.ceil(this.minCallIntervalSec - elapsedSec));
+        return {
+          allowed: false,
+          reason: `Local cooldown active: awaiting bar close (${remaining}s remaining) \u2014 AI quota preserved.`
+        };
+      }
+    }
+    if (context.spreadPips > maxSpreadPips) {
+      return {
+        allowed: false,
+        reason: `Local filter stand-down: spread (${context.spreadPips.toFixed(1)}p) exceeds cap (${maxSpreadPips}p).`
+      };
+    }
+    if (context.isNewsWindow) {
+      return {
+        allowed: false,
+        reason: "Local filter stand-down: high-impact macro news window active \u2014 AI quota preserved."
+      };
+    }
+    const currentPrice = context.smc.currentPrice || (context.bid + context.ask) / 2;
+    const isOil = context.epic.toUpperCase().includes("OIL");
+    const effectiveThreshold = isOil ? this.proximityThreshold : Math.max(this.proximityThreshold, currentPrice * 15e-4);
+    const swingHigh = context.smc.pivots.lastSwingHigh;
+    const swingLow = context.smc.pivots.lastSwingLow;
+    let nearPivot = false;
+    if (swingHigh !== null && Math.abs(swingHigh - currentPrice) <= effectiveThreshold) {
+      nearPivot = true;
+    }
+    if (swingLow !== null && Math.abs(currentPrice - swingLow) <= effectiveThreshold) {
+      nearPivot = true;
+    }
+    let nearZone = false;
+    for (const ob of context.smc.orderBlocks) {
+      if (currentPrice >= ob.low - effectiveThreshold && currentPrice <= ob.high + effectiveThreshold) {
+        nearZone = true;
+        break;
+      }
+    }
+    if (!nearZone) {
+      for (const fvg of context.smc.fvgs) {
+        if (!fvg.isMitigated && currentPrice >= fvg.bottom - effectiveThreshold && currentPrice <= fvg.top + effectiveThreshold) {
+          nearZone = true;
+          break;
+        }
+      }
+    }
+    if (!nearPivot && !nearZone) {
+      return {
+        allowed: false,
+        reason: "Local pre-filter stand-down: price is mid-range away from liquidity reversal zones (AI quota preserved)."
+      };
+    }
+    this.lastAiCallTimeMs = nowMs;
+    return {
+      allowed: true,
+      reason: "Price entered liquidity proximity zone \u2014 consulting ATHEER Cognitive Brain..."
+    };
+  }
+};
+var GeminiSkillBrainAdapter = class {
+  constructor(skillRepo) {
+    this.skillRepo = skillRepo;
+    this.modelName = "gemini-4-hydrogen";
+  }
+  isConfigured() {
+    return Boolean(process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY.trim().length > 0);
+  }
+  async evaluateMarket(context) {
+    const apiKey = process.env.GEMINI_API_KEY?.trim();
+    if (!apiKey) {
+      throw new Error("GEMINI_API_KEY is not configured on the server.");
+    }
+    const skill = this.skillRepo.getSkill(context.skillId);
+    const ai = new GoogleGenAI2({
+      apiKey,
+      httpOptions: {
+        headers: {
+          "User-Agent": "aistudio-build"
+        }
+      }
+    });
+    const compactedContext = {
+      skill_id: context.skillId,
+      symbol: context.epic,
+      lot_mode: context.lotMode,
+      market_data: {
+        bid: context.bid,
+        ask: context.ask,
+        spread_pips: context.spreadPips,
+        max_spread_pips: context.maxSpreadPips
+      },
+      smc_signals: {
+        current_price: context.smc.currentPrice,
+        fvgs: context.smc.fvgs.map((f) => ({
+          dir: f.direction,
+          top: f.top,
+          bottom: f.bottom,
+          mitigated: f.isMitigated
+        })),
+        order_blocks: context.smc.orderBlocks.map((o) => ({
+          dir: o.direction,
+          high: o.high,
+          low: o.low,
+          strength: o.strength
+        })),
+        pivots: context.smc.pivots
+      },
+      account_state: context.account,
+      open_position: context.openPosition,
+      is_news_window: context.isNewsWindow
+    };
+    const response = await withGeminiRetry(
+      this.modelName,
+      () => ai.models.generateContent({
+        model: this.modelName,
+        contents: `Analyze the structured market data below and return a strictly JSON execution decision in English:
+${JSON.stringify(
+          compactedContext
+        )}`,
+        config: {
+          thinkingConfig: { thinkingLevel: ThinkingLevel2.LOW },
+          systemInstruction: skill.content,
+          responseMimeType: "application/json",
+          responseSchema: {
+            type: Type2.OBJECT,
+            properties: {
+              skill_id: { type: Type2.STRING },
+              symbol: { type: Type2.STRING },
+              wave_direction: { type: Type2.STRING, enum: ["GO_LONG", "RETURN_SHORT", "WAIT"] },
+              action: {
+                type: Type2.STRING,
+                enum: ["BUY", "SELL", "FLIP_TO_BUY", "FLIP_TO_SELL", "HOLD"]
+              },
+              lot_mode: { type: Type2.STRING, enum: ["FIXED_MIN_LOT", "COMPOUNDING"] },
+              confidence_score: { type: Type2.INTEGER },
+              levels: {
+                type: Type2.OBJECT,
+                properties: {
+                  entry_price: { type: Type2.NUMBER },
+                  stop_loss: { type: Type2.NUMBER },
+                  take_profit: { type: Type2.NUMBER },
+                  expected_pips: { type: Type2.INTEGER },
+                  sl_pips: { type: Type2.INTEGER }
+                },
+                required: ["entry_price", "stop_loss", "take_profit", "expected_pips", "sl_pips"]
+              },
+              rationale: { type: Type2.STRING }
+            },
+            required: ["wave_direction", "action", "confidence_score", "levels", "rationale"]
+          }
+        }
+      })
+    );
+    const parsedRaw = JSON.parse(response.text || "{}");
+    const parsed = geminiSkillDecisionSchema.parse(parsedRaw);
+    const rationale = parsed.rationale ?? parsed.reasoning_ar ?? "Market structure evaluated \u2014 awaiting directional confirmation.";
+    return {
+      skillId: context.skillId,
+      symbol: context.epic,
+      waveDirection: parsed.wave_direction,
+      action: parsed.action,
+      lotMode: context.lotMode,
+      confidenceScore: parsed.confidence_score,
+      levels: {
+        entryPrice: parsed.levels.entry_price || (parsed.action.includes("BUY") ? context.ask : context.bid),
+        stopLoss: parsed.levels.stop_loss,
+        takeProfit: parsed.levels.take_profit,
+        expectedPips: parsed.levels.expected_pips,
+        slPips: parsed.levels.sl_pips
+      },
+      filtersStatus: {
+        spreadPips: context.spreadPips,
+        isSpreadValid: context.spreadPips <= context.maxSpreadPips,
+        isTrendExplosion: context.smc.pivots.isTrendExplosion,
+        isNewsWindow: context.isNewsWindow,
+        marginLevelPct: context.account.marginLevelPct
+      },
+      rationale,
+      providerUsed: `GEMINI:${this.modelName}`,
+      evaluatedAt: (/* @__PURE__ */ new Date()).toISOString()
+    };
+  }
+};
+async function architectSkillDraft(params) {
+  const cleanId = params.skillId?.trim().replace(/[^a-zA-Z0-9_-]/g, "_").toLowerCase() || `custom_${Date.now().toString(36)}`;
+  const target = (params.targetAsset || "OIL_CRUDE").toUpperCase();
+  const horizon = params.horizon || "INTRADAY";
+  const apiKey = process.env.GEMINI_API_KEY?.trim();
+  if (apiKey) {
+    try {
+      const ai = new GoogleGenAI2({
+        apiKey,
+        httpOptions: { headers: { "User-Agent": "aistudio-build" } }
+      });
+      const response = await withGeminiRetry(
+        "gemini-4-hydrogen",
+        () => ai.models.generateContent({
+          model: "gemini-4-hydrogen",
+          contents: `Convert this trading strategy requirement into an institutional ATHEER Markdown Skill Profile in strict English.
+Include metadata headers:
+# Skill Profile: <Title>
+**Skill ID:** \`${cleanId}\`
+**Target Asset:** \`${target}\`
+**Horizon:** \`${horizon}\`
+**Autonomy Mode:** \`CO_PILOT\`
+**Lot Mode:** \`COMPOUNDING\`
+**Max Daily Trades:** \`10\`
+**Max Spread:** \`5.5\` Pips
+**Break-Even:** \`15\` Pips
+**Risk Per Trade:** \`1.0\`%
+**Time Exit:** \`60\` minutes
+
+Never reference future bars or lookahead prices. User brief: ${params.prompt}`,
+          config: {
+            thinkingConfig: { thinkingLevel: ThinkingLevel2.LOW }
+          }
+        })
+      );
+      if (response.text && response.text.trim().length > 80) {
+        return { skillId: cleanId, content: response.text.trim(), usedGemini: true };
+      }
+    } catch {
+    }
+  }
+  const lotMode = horizon === "SCALP" ? "FIXED_MIN_LOT" : "COMPOUNDING";
+  const maxTrades = horizon === "SCALP" ? 35 : horizon === "INTRADAY" ? 8 : 4;
+  const maxSpread = target.includes("OIL") ? 5.5 : 6;
+  const bePips = horizon === "SCALP" ? 10 : 18;
+  const timeExit = horizon === "SCALP" ? 20 : 120;
+  const content = `# Skill Profile: ${params.prompt.slice(0, 56).trim() || "Custom Quantitative Strategy"}
+**Skill ID:** \`${cleanId}\`
+**Target Asset:** \`${target}\`
+**Horizon:** \`${horizon}\`
+**Autonomy Mode:** \`CO_PILOT\`
+**Lot Mode:** \`${lotMode}\`
+**Max Daily Trades:** \`${maxTrades}\`
+**Max Spread:** \`${maxSpread}\` Pips
+**Break-Even:** \`${bePips}\` Pips
+**Risk Per Trade:** \`1.0\`%
+**Time Exit:** \`${timeExit}\` minutes
+
+## 1. Strategic Objective
+${params.prompt.trim()}
+
+## 2. Entry & Liquidity Rules (Strict Completed-Bar Only)
+- Evaluate only completed historical bars and live bid/ask quotes; never use future bar information.
+- Confirm Order Block or unmitigated Fair Value Gap alignment before triggering directional conviction.
+- Suppress entries whenever spread exceeds \`${maxSpread}\` Pips or macro news blackout is active.
+
+## 3. Capital Protection & Exit Protocol
+- Move stop-loss to entry plus spread automatically once unrealized profit reaches \`+${bePips}\` Pips.
+- Apply RiskWarden 2-loss circuit breaker (60-minute cooldown) and hard daily drawdown cap.
+
+## 4. Mandatory JSON Decision Contract
+Return strictly JSON containing \`wave_direction\`, \`action\`, \`confidence_score\`, \`levels\`, and concise English \`rationale\`.
+`;
+  return { skillId: cleanId, content, usedGemini: false };
+}
+var ATIEDeterministicQuant = class {
+  static evaluate(context, options) {
+    const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+    const { smc, bid, ask, spreadPips, maxSpreadPips, openPosition, isNewsWindow, account } = context;
+    const isSpreadValid = spreadPips <= maxSpreadPips;
+    const isTrendExplosion = smc.pivots.isTrendExplosion;
+    const decimals = smc.decimalPlaces;
+    const round = (n) => Number(n.toFixed(Math.min(6, Math.max(0, decimals))));
+    const providerUsed = options?.providerTag ?? "ATIE_DETERMINISTIC_QUANT";
+    const prefix = options?.reasonPrefix ?? "";
+    const holdDecision = (reason) => ({
+      skillId: context.skillId,
+      symbol: context.epic,
+      waveDirection: "WAIT",
+      action: "HOLD",
+      lotMode: context.lotMode,
+      confidenceScore: 0,
+      levels: { entryPrice: 0, stopLoss: 0, takeProfit: 0, expectedPips: 0, slPips: 0 },
+      filtersStatus: {
+        spreadPips,
+        isSpreadValid,
+        isTrendExplosion,
+        isNewsWindow,
+        marginLevelPct: account.marginLevelPct
+      },
+      rationale: `${prefix}${reason}`,
+      providerUsed,
+      evaluatedAt: nowIso
+    });
+    if (isNewsWindow) {
+      return holdDecision("Precautionary stand-down: high-impact macro news window active.");
+    }
+    if (!isSpreadValid) {
+      return holdDecision(
+        `Current spread (${spreadPips.toFixed(1)} Pips) exceeds maximum allowed ceiling (${maxSpreadPips} Pips).`
+      );
+    }
+    const latestBullOb = [...smc.orderBlocks].reverse().find((o) => o.direction === "BULLISH");
+    const latestBearOb = [...smc.orderBlocks].reverse().find((o) => o.direction === "BEARISH");
+    const latestBullFvg = [...smc.fvgs].reverse().find((f) => f.direction === "BULLISH" && !f.isMitigated);
+    const latestBearFvg = [...smc.fvgs].reverse().find((f) => f.direction === "BEARISH" && !f.isMitigated);
+    const swingLow = smc.pivots.lastSwingLow;
+    const swingHigh = smc.pivots.lastSwingHigh;
+    const range = swingHigh && swingLow ? Math.max(0, swingHigh - swingLow) : 0;
+    const isOil = context.epic.toUpperCase().includes("OIL");
+    const slDist = isOil ? 0.15 : Math.max(range * 0.25, bid * 3e-3);
+    const tpDist = isOil ? 0.22 : Math.max(slDist * 2, range * 0.55);
+    const nearOilLow = isOil && swingLow !== null && Math.abs(bid - swingLow) <= 0.045;
+    const nearOilHigh = isOil && swingHigh !== null && Math.abs(swingHigh - ask) <= 0.045;
+    const nearBottomZone = nearOilLow || latestBullOb && bid <= latestBullOb.high * 1.0015 && bid >= latestBullOb.low * 0.9985 || latestBullFvg && bid <= latestBullFvg.top * 1.0015 || swingLow !== null && range > 0 && bid <= swingLow + range * 0.28;
+    const nearTopZone = nearOilHigh || latestBearOb && ask >= latestBearOb.low * 0.9985 && ask <= latestBearOb.high * 1.0015 || latestBearFvg && ask >= latestBearFvg.bottom * 0.9985 || swingHigh !== null && range > 0 && ask >= swingHigh - range * 0.28;
+    let action = "HOLD";
+    let waveDirection = "WAIT";
+    let rationale = "ATIE Quant: price remains mid-channel outside actionable liquidity boundaries.";
+    let confidence = 45;
+    if (openPosition) {
+      if (openPosition.direction === "BUY" && nearTopZone && openPosition.currentPips >= 12 && !isTrendExplosion) {
+        action = context.skillId === "usoil_pingpong" ? "FLIP_TO_SELL" : "HOLD";
+        waveDirection = action === "FLIP_TO_SELL" ? "RETURN_SHORT" : "WAIT";
+        rationale = action === "FLIP_TO_SELL" ? `ATIE Quant: outbound BUY wave reached upper liquidity at ${ask} (+${openPosition.currentPips} Pips) \u2014 executing atomic flip to SELL wave.` : `ATIE Quant: holding open BUY position (+${openPosition.currentPips} Pips).`;
+        confidence = 82;
+      } else if (openPosition.direction === "SELL" && nearBottomZone && openPosition.currentPips >= 12 && !isTrendExplosion) {
+        action = context.skillId === "usoil_pingpong" ? "FLIP_TO_BUY" : "HOLD";
+        waveDirection = action === "FLIP_TO_BUY" ? "GO_LONG" : "WAIT";
+        rationale = action === "FLIP_TO_BUY" ? `ATIE Quant: return SELL wave tapped lower liquidity at ${bid} (+${openPosition.currentPips} Pips) \u2014 executing atomic flip to BUY wave.` : `ATIE Quant: holding open SELL position (+${openPosition.currentPips} Pips).`;
+        confidence = 82;
+      } else if (isTrendExplosion) {
+        rationale = "ATIE Quant: momentum trend explosion detected \u2014 locking counter-trend flip to protect capital.";
+      } else {
+        rationale = `ATIE Quant: active ${openPosition.direction} position (${openPosition.currentPips >= 0 ? "+" : ""}${openPosition.currentPips} Pips) under active supervision.`;
+      }
+    } else if (nearBottomZone && !(isTrendExplosion && smc.pivots.consecutiveDirection === "BEAR")) {
+      action = "BUY";
+      waveDirection = "GO_LONG";
+      confidence = latestBullOb && latestBullFvg ? 86 : 76;
+      rationale = swingLow !== null ? `ATIE Quant: outbound BUY rebound from liquidity swing low ${swingLow} near ${round(bid)}.` : `ATIE Quant: outbound BUY setup at bullish Order Block / FVG demand near ${round(bid)}.`;
+    } else if (nearTopZone && !(isTrendExplosion && smc.pivots.consecutiveDirection === "BULL")) {
+      action = "SELL";
+      waveDirection = "RETURN_SHORT";
+      confidence = latestBearOb && latestBearFvg ? 86 : 76;
+      rationale = swingHigh !== null ? `ATIE Quant: return SELL fade from liquidity swing high ${swingHigh} near ${round(ask)}.` : `ATIE Quant: return SELL setup at bearish Order Block / FVG supply near ${round(ask)}.`;
+    } else if (isTrendExplosion) {
+      rationale = "ATIE Quant: accelerating directional impulse detected \u2014 waiting for fresh structural swing pivots.";
+    }
+    const isBuySide = action === "BUY" || action === "FLIP_TO_BUY";
+    const entryPrice = action === "HOLD" ? 0 : round(isBuySide ? ask : bid);
+    const stopLoss = action === "HOLD" ? 0 : round(isBuySide ? entryPrice - slDist : entryPrice + slDist);
+    const takeProfit = action === "HOLD" ? 0 : round(isBuySide ? entryPrice + tpDist : entryPrice - tpDist);
+    const expectedPips = action === "HOLD" ? 0 : Math.round(
+      Math.abs(
+        calculatePipsBetweenPrices(
+          context.epic,
+          entryPrice,
+          takeProfit,
+          isBuySide ? "BUY" : "SELL"
+        )
+      )
+    );
+    const slPips = action === "HOLD" ? 0 : Math.round(
+      Math.abs(
+        calculatePipsBetweenPrices(
+          context.epic,
+          entryPrice,
+          stopLoss,
+          isBuySide ? "BUY" : "SELL"
+        )
+      )
+    );
+    return {
+      skillId: context.skillId,
+      symbol: context.epic,
+      waveDirection,
+      action,
+      lotMode: context.lotMode,
+      confidenceScore: confidence,
+      levels: {
+        entryPrice,
+        stopLoss,
+        takeProfit,
+        expectedPips,
+        slPips
+      },
+      filtersStatus: {
+        spreadPips,
+        isSpreadValid,
+        isTrendExplosion,
+        isNewsWindow,
+        marginLevelPct: account.marginLevelPct
+      },
+      rationale: `${prefix}${rationale}`,
+      providerUsed,
+      evaluatedAt: nowIso
+    };
+  }
+};
+var DeterministicSkillBrainAdapter = class {
+  async evaluateMarket(context) {
+    return ATIEDeterministicQuant.evaluate(context);
+  }
+};
+
+// server/skillRuntime.ts
+import crypto12 from "crypto";
+
+// server/conflictAdjudicator.ts
+import crypto11 from "crypto";
+function directionOfAction(action) {
+  if (action === "BUY" || action === "FLIP_TO_BUY") return "BUY";
+  if (action === "SELL" || action === "FLIP_TO_SELL") return "SELL";
+  return null;
+}
+function computeRegimeWeight(horizon, regime, isTrendExplosion) {
+  if (isTrendExplosion && horizon === "SCALP") return 0.7;
+  switch (regime) {
+    case "RANGE_BOUND":
+    case "LOW_VOLATILITY":
+      return horizon === "SCALP" ? 1.25 : horizon === "INTRADAY" ? 1 : 0.85;
+    case "TRENDING_UP":
+    case "TRENDING_DOWN":
+    case "BREAKOUT":
+      return horizon === "SCALP" ? 0.85 : horizon === "INTRADAY" ? 1.15 : 1.25;
+    case "HIGH_VOLATILITY":
+    case "EVENT_DRIVEN":
+      return horizon === "SCALP" ? 0.65 : 0.9;
+    case "TRANSITIONAL_UNCERTAIN":
+    default:
+      return 0.85;
+  }
+}
+var ConflictAdjudicator = class {
+  static adjudicate(params) {
+    const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+    const adjudicationId = `adj-${crypto11.randomBytes(4).toString("hex")}`;
+    const isHighVolNewsShock = params.isNewsWindow || params.regime === "EVENT_DRIVEN" || params.regime === "HIGH_VOLATILITY" && params.isTrendExplosion;
+    let policyApplied = params.requestedPolicy;
+    let policyOverriddenReason = null;
+    if (params.requestedPolicy === "DOMINANT_CONVICTION_SIZE_HAIRCUT") {
+      if (isHighVolNewsShock) {
+        policyApplied = "STRICT_CONSENSUS_FLAT";
+        policyOverriddenReason = "Automatic STRICT_CONSENSUS_FLAT override during HIGH_VOL_NEWS_SHOCK regime.";
+      } else if (params.laserFocusActive) {
+        policyApplied = "STRICT_CONSENSUS_FLAT";
+        policyOverriddenReason = "Automatic STRICT_CONSENSUS_FLAT override under Single-Asset Laser Focus mode.";
+      }
+    }
+    const quarantinedSet = new Set(
+      (params.skillsMetadata ?? []).filter((s) => s.quarantined).map((s) => s.skillId)
+    );
+    const activeCandidates = params.candidates.filter(
+      (c) => directionOfAction(c.action) !== null && !quarantinedSet.has(c.skillId)
+    );
+    if (activeCandidates.length === 0) {
+      return {
+        adjudicationId,
+        epic: params.epic,
+        environment: params.environment,
+        policyApplied,
+        policyOverriddenReason,
+        regime: params.regime,
+        winningAction: "HOLD",
+        winningSkillId: null,
+        dominantScore: 0,
+        opposingScore: 0,
+        sizeMultiplier: 0,
+        deadbandBlocked: false,
+        stageNotes: {
+          stage1HorizonTriage: "No active directional skill theses queued for adjudication.",
+          stage2RegimeWeighting: `Regime ${params.regime} evaluated across active horizons.`,
+          stage3CrossAssetCritique: "No directional proposals required cross-asset critique.",
+          stage4PolicyResolution: "Consensus HOLD \u2014 capital remains uncommitted."
+        },
+        suppressedTheses: [],
+        decidedAt: nowIso
+      };
+    }
+    const refMatch = (params.referenceFeeds ?? []).find(
+      (r) => r.mappedEpic.toUpperCase() === params.epic.toUpperCase() && r.status === "LIVE"
+    );
+    const scored = activeCandidates.map((c) => {
+      const dir = directionOfAction(c.action);
+      const regimeWeight = computeRegimeWeight(c.horizon, params.regime, params.isTrendExplosion);
+      let score = c.confidenceScore * regimeWeight;
+      const notes = [];
+      if (typeof params.synthCvd === "number" && Math.abs(params.synthCvd) > 0.25) {
+        const cvdAligned = dir === "BUY" && params.synthCvd > 0 || dir === "SELL" && params.synthCvd < 0;
+        score *= cvdAligned ? 1.08 : 0.9;
+        notes.push(cvdAligned ? "OTC synthCvd aligned (+8%)" : "OTC synthCvd divergent (-10%)");
+      }
+      if (refMatch && Math.abs(refMatch.orderFlowImbalance) >= 0.15) {
+        const refAligned = dir === "BUY" && refMatch.orderFlowImbalance > 0 || dir === "SELL" && refMatch.orderFlowImbalance < 0;
+        score *= refAligned ? 1.1 : 0.88;
+        notes.push(
+          refAligned ? `${refMatch.source} flow aligned (+10%)` : `${refMatch.source} flow counter (-12%)`
+        );
+      }
+      return {
+        candidate: c,
+        dir,
+        weightedScore: Number(score.toFixed(2)),
+        critiqueNote: notes.join("; ") || "Baseline regime-weighted score"
+      };
+    });
+    let buyScore = 0;
+    let sellScore = 0;
+    for (const s of scored) {
+      if (s.dir === "BUY") buyScore += s.weightedScore;
+      else sellScore += s.weightedScore;
+    }
+    const dominantDir = buyScore >= sellScore ? "BUY" : "SELL";
+    const dominantScore = Number(Math.max(buyScore, sellScore).toFixed(2));
+    const opposingScore = Number(Math.min(buyScore, sellScore).toFixed(2));
+    const dominantCandidates = scored.filter((s) => s.dir === dominantDir).sort((a, b) => b.weightedScore - a.weightedScore);
+    const opposingCandidates = scored.filter((s) => s.dir !== dominantDir).sort((a, b) => b.weightedScore - a.weightedScore);
+    const topWinner = dominantCandidates[0];
+    let winningAction = topWinner.candidate.action;
+    let winningSkillId = topWinner.candidate.skillId;
+    let sizeMultiplier = 1;
+    let deadbandBlocked = false;
+    let stage4Note = "";
+    if (policyApplied === "STRICT_CONSENSUS_FLAT") {
+      if (opposingScore > 0) {
+        winningAction = "HOLD";
+        winningSkillId = null;
+        sizeMultiplier = 0;
+        deadbandBlocked = true;
+        stage4Note = `STRICT_CONSENSUS_FLAT vetoed ${dominantDir} (${dominantScore}) due to opposing score ${opposingScore}.`;
+      } else {
+        stage4Note = `STRICT_CONSENSUS_FLAT unanimous ${dominantDir} conviction (${dominantScore}) approved at 1.00x size.`;
+      }
+    } else if (policyApplied === "HEDGED_SUBACCOUNT_ISOLATION") {
+      sizeMultiplier = 1;
+      stage4Note = opposingScore > 0 ? `HEDGED_SUBACCOUNT_ISOLATION isolated ${dominantDir} (${dominantScore}) at 1.00x; ${opposingCandidates.length} counter-thesis ghosted.` : `HEDGED_SUBACCOUNT_ISOLATION approved ${dominantDir} (${dominantScore}) at 1.00x.`;
+    } else {
+      const oppositionRatio = dominantScore > 0 ? opposingScore / dominantScore : 1;
+      if (opposingScore > 0 && oppositionRatio >= 0.85) {
+        winningAction = "HOLD";
+        winningSkillId = null;
+        sizeMultiplier = 0;
+        deadbandBlocked = true;
+        stage4Note = `Deadband stand-down: opposing score (${opposingScore}) within \xB115% of dominant (${dominantScore}).`;
+      } else if (opposingScore > 0) {
+        sizeMultiplier = Number(Math.max(0.25, Math.min(1, 1 - oppositionRatio)).toFixed(2));
+        stage4Note = `DOMINANT_CONVICTION_SIZE_HAIRCUT approved ${dominantDir} with ${(sizeMultiplier * 100).toFixed(0)}% size haircut (${dominantScore} vs opposing ${opposingScore}).`;
+      } else {
+        sizeMultiplier = 1;
+        stage4Note = `Uncontested ${dominantDir} conviction (${dominantScore}) approved at 100% size.`;
+      }
+    }
+    const suppressedTheses = [
+      ...opposingCandidates.map((o) => ({
+        thesisId: `sup-${crypto11.randomBytes(3).toString("hex")}`,
+        skillId: o.candidate.skillId,
+        agentName: o.candidate.agentName,
+        direction: o.dir,
+        rawConfidence: o.candidate.confidenceScore,
+        regimeWeightedScore: o.weightedScore,
+        entryPrice: o.candidate.entryPrice,
+        stopLoss: o.candidate.stopLoss,
+        takeProfit: o.candidate.takeProfit,
+        suppressionReason: deadbandBlocked ? `Blocked inside adjudication deadband (${o.critiqueNote})` : `Outvoted by ${dominantDir} swarm consensus (${o.critiqueNote})`,
+        createdAt: nowIso
+      })),
+      ...deadbandBlocked ? dominantCandidates.map((d) => ({
+        thesisId: `sup-${crypto11.randomBytes(3).toString("hex")}`,
+        skillId: d.candidate.skillId,
+        agentName: d.candidate.agentName,
+        direction: d.dir,
+        rawConfidence: d.candidate.confidenceScore,
+        regimeWeightedScore: d.weightedScore,
+        entryPrice: d.candidate.entryPrice,
+        stopLoss: d.candidate.stopLoss,
+        takeProfit: d.candidate.takeProfit,
+        suppressionReason: stage4Note,
+        createdAt: nowIso
+      })) : []
+    ];
+    return {
+      adjudicationId,
+      epic: params.epic,
+      environment: params.environment,
+      policyApplied,
+      policyOverriddenReason,
+      regime: params.regime,
+      winningAction,
+      winningSkillId,
+      dominantScore,
+      opposingScore,
+      sizeMultiplier,
+      deadbandBlocked,
+      stageNotes: {
+        stage1HorizonTriage: `Triaged ${activeCandidates.length} thesis(es) across ${params.laserFocusActive ? "Laser Focus" : "multi-horizon"} pool.`,
+        stage2RegimeWeighting: `Regime ${params.regime} weighted BUY=${buyScore.toFixed(
+          1
+        )} vs SELL=${sellScore.toFixed(1)}.`,
+        stage3CrossAssetCritique: scored.map((s) => `${s.candidate.skillId}: ${s.critiqueNote}`).join(" | "),
+        stage4PolicyResolution: stage4Note
+      },
+      suppressedTheses,
+      decidedAt: nowIso
+    };
+  }
+};
+
+// server/newsSentinel.ts
+var NewsSentinel = class {
+  checkNewsGuard(params) {
+    const now = params.now ?? /* @__PURE__ */ new Date();
+    const nowMs = now.getTime();
+    const beforeMin = params.blackoutBeforeMinutes ?? 30;
+    const afterMin = params.blackoutAfterMinutes ?? 20;
+    const upperEpic = params.epic.toUpperCase();
+    let nextEventTitle = null;
+    let minPositiveMinutes = null;
+    for (const ev of params.economicCalendar) {
+      if (ev.impact !== "HIGH") continue;
+      const evMs = Date.parse(ev.scheduledAt);
+      if (!Number.isFinite(evMs)) continue;
+      const affectsEpic = ev.affectedEpics.some((e) => e.toUpperCase() === upperEpic) || upperEpic.includes(ev.currency.toUpperCase()) || ev.currency.toUpperCase() === "USD" && (upperEpic.includes("OIL") || upperEpic.includes("GOLD") || upperEpic.includes("US"));
+      if (!affectsEpic) continue;
+      const diffMinutes = (evMs - nowMs) / 6e4;
+      if (diffMinutes >= -afterMin && diffMinutes <= beforeMin) {
+        return {
+          isBlocked: true,
+          reason: `High-impact news blackout active: ${ev.title} (${ev.currency})`,
+          nextEventTitle: ev.title,
+          minutesToEvent: Math.round(diffMinutes)
+        };
+      }
+      if (diffMinutes > 0 && (minPositiveMinutes === null || diffMinutes < minPositiveMinutes)) {
+        minPositiveMinutes = Math.round(diffMinutes);
+        nextEventTitle = ev.title;
+      }
+    }
+    const isOil = upperEpic.includes("OIL") || upperEpic.includes("USOIL") || upperEpic.includes("WTI");
+    if (isOil && now.getUTCDay() === 3) {
+      const utcMinutes = now.getUTCHours() * 60 + now.getUTCMinutes();
+      const eiaMinutesUtc = 15 * 60 + 30;
+      const diffFromEia = eiaMinutesUtc - utcMinutes;
+      if (diffFromEia >= -afterMin && diffFromEia <= beforeMin) {
+        return {
+          isBlocked: true,
+          reason: "Oil news blackout active: EIA Crude Oil Inventories release window (Wednesday 15:30 UTC -30m/+20m).",
+          nextEventTitle: "EIA Crude Oil Inventories",
+          minutesToEvent: Math.round(diffFromEia)
+        };
+      }
+      if (diffFromEia > 0 && (minPositiveMinutes === null || diffFromEia < minPositiveMinutes)) {
+        minPositiveMinutes = Math.round(diffFromEia);
+        nextEventTitle = "EIA Crude Oil Inventories";
+      }
+    }
+    return {
+      isBlocked: false,
+      reason: null,
+      nextEventTitle,
+      minutesToEvent: minPositiveMinutes
+    };
+  }
+};
+
+// server/skillRuntime.ts
+var SkillRuntimeEngine = class {
+  constructor(store2, marketFeed2, riskEngine, orchestrator, skillRepo = new SkillRepository(), telegram, aiGatekeeper) {
+    this.store = store2;
+    this.marketFeed = marketFeed2;
+    this.riskEngine = riskEngine;
+    this.orchestrator = orchestrator;
+    this.skillRepo = skillRepo;
+    this.telegram = telegram;
+    this.smcDetector = new SMCMarketDetector();
+    this.newsSentinel = new NewsSentinel();
+    this.deterministicBrain = new DeterministicSkillBrainAdapter();
+    this.breakEvenMarked = /* @__PURE__ */ new Set();
+    this.lastTickMonitorMs = /* @__PURE__ */ new Map();
+    this.inFlightMonitor = /* @__PURE__ */ new Set();
+    this.geminiBrain = new GeminiSkillBrainAdapter(this.skillRepo);
+    this.aiGatekeeper = aiGatekeeper ?? new LocalAIGatekeeper(60, 0.06);
+  }
+  setReferenceFeedProvider(fn) {
+    this.referenceFeedProvider = fn;
+  }
+  getRuntimeState() {
+    const tz = this.store.state.preferences?.timezone || "UTC";
+    const todayKey = getDateKeyInTimezone((/* @__PURE__ */ new Date()).toISOString(), tz);
+    if (!this.store.state.skillRuntime) {
+      this.store.state.skillRuntime = {
+        activeSkillId: "usoil_pingpong",
+        targetEpic: "OIL_CRUDE",
+        lotMode: "FIXED_MIN_LOT",
+        isBotActive: false,
+        laserFocusActive: false,
+        conflictPolicy: "DOMINANT_CONVICTION_SIZE_HAIRCUT",
+        dailyPipsCollected: 0,
+        dailyTradesCount: 0,
+        consecutiveLosses: 0,
+        cooldownUntilMs: 0,
+        maxDailyTrades: 50,
+        maxSpreadPips: 5.5,
+        minMarginLevelPct: 150,
+        dailyLossCapPct: 2.5,
+        dailyDateKey: todayKey,
+        lastAiReasoning: "System ready \u2014 USOIL Ping-Pong wave skill awaiting evaluation or activation.",
+        lastDecisionAction: "HOLD",
+        lastDecisionExecuted: false,
+        lastSmcSummary: null,
+        lastNewsGuardStatus: null,
+        lastAdjudication: null,
+        lastEvaluatedAt: null
+      };
+    }
+    const rt = this.store.state.skillRuntime;
+    if (rt.dailyDateKey !== todayKey) {
+      rt.dailyDateKey = todayKey;
+      rt.dailyPipsCollected = 0;
+      rt.dailyTradesCount = 0;
+      rt.consecutiveLosses = 0;
+      rt.cooldownUntilMs = 0;
+      this.store.save();
+    }
+    return rt;
+  }
+  listSkills() {
+    return this.skillRepo.listSkills(this.store.state.skillAutonomyOverrides);
+  }
+  getSkill(skillId) {
+    return this.skillRepo.getSkill(
+      skillId,
+      this.store.state.skillAutonomyOverrides?.[skillId]
+    );
+  }
+  saveSkill(skillId, content, actor) {
+    const saved = this.skillRepo.saveSkill(skillId, content);
+    this.store.appendAudit({
+      actor,
+      domain: "STRATEGY",
+      environment: "GLOBAL",
+      action: "SKILL_MARKDOWN_UPDATED",
+      correlationId: `skill-${skillId}-${Date.now()}`,
+      summary: `Updated live skill profile ${skillId}.md (${content.length} chars${saved.quarantined ? " \u2014 QUARANTINED by anti-lookahead validator" : ""})`
+    });
+    this.store.save();
+    return this.getSkill(skillId);
+  }
+  setSkillAutonomy(skillId, mode, actor) {
+    const profile = this.getSkill(skillId);
+    if (profile.quarantined && mode !== "OFF") {
+      throw new Error(
+        profile.quarantineReason ?? `Skill ${skillId} is quarantined due to static anti-lookahead check failure.`
+      );
+    }
+    if (!this.store.state.skillAutonomyOverrides) {
+      this.store.state.skillAutonomyOverrides = {};
+    }
+    this.store.state.skillAutonomyOverrides[skillId] = mode;
+    this.store.appendAudit({
+      actor,
+      domain: "STRATEGY",
+      environment: this.store.state.activeEnvironment,
+      action: "SKILL_AUTONOMY_UPDATED",
+      correlationId: `skill-aut-${skillId}-${Date.now()}`,
+      summary: `Set ${skillId} autonomy mode to ${mode}`
+    });
+    this.store.save();
+    return this.getSkill(skillId);
+  }
+  setConflictPolicy(policy, actor) {
+    const rt = this.getRuntimeState();
+    rt.conflictPolicy = policy;
+    this.store.appendAudit({
+      actor,
+      domain: "STRATEGY",
+      environment: this.store.state.activeEnvironment,
+      action: "CONFLICT_POLICY_UPDATED",
+      correlationId: `policy-${Date.now()}`,
+      summary: `Updated Cognitive Swarm conflict policy to ${policy}`
+    });
+    this.store.save();
+    return rt;
+  }
+  setLaserFocus(enabled, epic, actor) {
+    const rt = this.getRuntimeState();
+    rt.laserFocusActive = enabled;
+    if (epic) {
+      rt.targetEpic = epic.toUpperCase();
+    }
+    rt.lastAiReasoning = enabled ? `Laser Focus locked on ${rt.targetEpic} \u2014 STRICT_CONSENSUS_FLAT adjudication override engaged.` : `Laser Focus disengaged \u2014 multi-asset conflict policy (${rt.conflictPolicy ?? "DOMINANT_CONVICTION_SIZE_HAIRCUT"}) restored.`;
+    this.store.appendAudit({
+      actor,
+      domain: "STRATEGY",
+      environment: this.store.state.activeEnvironment,
+      action: enabled ? "LASER_FOCUS_ENABLED" : "LASER_FOCUS_DISABLED",
+      correlationId: `laser-${Date.now()}`,
+      summary: `Laser Focus ${enabled ? "ENGAGED" : "DISENGAGED"} on ${rt.targetEpic}`
+    });
+    this.store.save();
+    return rt;
+  }
+  selectSkill(params, actor) {
+    const profile = this.getSkill(params.skillId);
+    const rt = this.getRuntimeState();
+    rt.activeSkillId = profile.skillId;
+    rt.lotMode = params.lotMode ?? profile.lotMode;
+    rt.maxDailyTrades = params.maxDailyTrades ?? profile.maxDailyTrades;
+    if (profile.skillId === "usoil_pingpong") {
+      const hasOilCrude = this.store.state.instruments.some(
+        (i) => i.brokerEpic === "OIL_CRUDE"
+      );
+      const hasUsOil = this.store.state.instruments.some((i) => i.brokerEpic === "USOIL");
+      rt.targetEpic = params.targetEpic?.toUpperCase() ?? (hasOilCrude ? "OIL_CRUDE" : hasUsOil ? "USOIL" : "OIL_CRUDE");
+      rt.maxSpreadPips = params.maxSpreadPips ?? profile.parameters.maxSpreadPips ?? 5.5;
+    } else {
+      rt.targetEpic = params.targetEpic?.toUpperCase() ?? (profile.skillId === "multi_sniper" ? "GOLD" : rt.targetEpic || "GOLD");
+      rt.maxSpreadPips = params.maxSpreadPips ?? profile.parameters.maxSpreadPips ?? 6;
+    }
+    rt.lastAiReasoning = `Activated skill "${profile.title}" on ${rt.targetEpic} (${rt.lotMode === "FIXED_MIN_LOT" ? "Fixed Min Lot" : "Protected Step-Compounding"}, mode=${profile.autonomyMode}).`;
+    this.store.appendAudit({
+      actor,
+      domain: "STRATEGY",
+      environment: this.store.state.activeEnvironment,
+      action: "SKILL_SELECTED",
+      correlationId: `skill-sel-${Date.now()}`,
+      summary: `Switched active skill to ${rt.activeSkillId} (${rt.targetEpic}, ${rt.lotMode}, maxTrades=${rt.maxDailyTrades})`
+    });
+    this.store.save();
+    return rt;
+  }
+  setBotActive(isBotActive, actor) {
+    const rt = this.getRuntimeState();
+    rt.isBotActive = isBotActive;
+    if (isBotActive && rt.targetEpic) {
+      const env = this.store.state.activeEnvironment;
+      const cfg = this.store.state.atieConfig;
+      if (cfg) {
+        if (!cfg.automatedEpicsByEnv) {
+          cfg.automatedEpicsByEnv = { PAPER: [], DEMO: [], LIVE: [] };
+        }
+        const current = cfg.automatedEpicsByEnv[env] ?? [];
+        const upper = rt.targetEpic.toUpperCase();
+        if (!current.includes(upper)) {
+          cfg.automatedEpicsByEnv[env] = [...current, upper];
+          cfg.monitoredEpics = [...cfg.automatedEpicsByEnv[env]];
+        }
+      }
+    }
+    rt.lastAiReasoning = isBotActive ? `Started automated ${rt.activeSkillId} loop on ${rt.targetEpic} \u2014 monitoring live SMC wave liquidity.` : "Paused automated skill loop \u2014 manual supervision mode active.";
+    this.store.appendAudit({
+      actor,
+      domain: "STRATEGY",
+      environment: this.store.state.activeEnvironment,
+      action: isBotActive ? "SKILL_BOT_STARTED" : "SKILL_BOT_STOPPED",
+      correlationId: `skill-bot-${Date.now()}`,
+      summary: `${rt.activeSkillId} automated loop ${isBotActive ? "ENABLED" : "PAUSED"} (${rt.targetEpic})`
+    });
+    this.store.save();
+    return rt;
+  }
+  recordClosedTradeOutcome(params) {
+    const rt = this.getRuntimeState();
+    rt.dailyPipsCollected = Number((rt.dailyPipsCollected + params.pipsEarned).toFixed(1));
+    rt.dailyTradesCount += 1;
+    if (params.realizedPnl < 0) {
+      rt.consecutiveLosses += 1;
+      if (rt.consecutiveLosses >= 2) {
+        rt.cooldownUntilMs = Date.now() + 60 * 6e4;
+        rt.lastAiReasoning = "Circuit Breaker Engaged: 60-minute cooldown activated after 2 consecutive losses to protect capital.";
+        if (this.telegram?.isEnabled()) {
+          void this.telegram.notifyRiskBreaker(
+            "2-Loss Circuit Breaker",
+            `2 consecutive losses on ${params.epic}. Trading paused for 60m cooldown.`
+          );
+        }
+      }
+    } else {
+      rt.consecutiveLosses = 0;
+    }
+    if (params.positionId) {
+      closeTradeDossier(this.store.state, {
+        positionId: params.positionId,
+        realizedPnlUsd: params.realizedPnl,
+        realizedPips: params.pipsEarned,
+        closeReason: params.reason
+      });
+    }
+    if (this.telegram?.isEnabled()) {
+      void this.telegram.notifyTradeClosed(
+        params.epic,
+        params.pipsEarned,
+        rt.dailyPipsCollected,
+        params.reason
+      );
+    }
+    this.store.save();
+  }
+  async resolveCoPilotProposal(proposalId, decision, actor) {
+    const proposals = this.store.state.coPilotProposals ?? [];
+    const proposal = proposals.find((p) => p.proposalId === proposalId);
+    if (!proposal) {
+      throw new Error(`Co-Pilot proposal ${proposalId} not found.`);
+    }
+    if (proposal.status !== "PENDING") {
+      return { proposal, executed: false, error: `Proposal already ${proposal.status}.` };
+    }
+    if (decision === "DISMISS") {
+      proposal.status = "DISMISSED";
+      proposal.resolvedAt = (/* @__PURE__ */ new Date()).toISOString();
+      this.store.save();
+      return { proposal, executed: false, error: null };
+    }
+    const inst = this.store.state.instruments.find((i) => i.brokerEpic === proposal.epic);
+    if (!inst) {
+      throw new Error(`Instrument ${proposal.epic} unavailable for Co-Pilot execution.`);
+    }
+    const minDeal = Math.max(1e-3, inst.spec.minDealSize || 0.01);
+    const step = Math.max(1e-3, inst.spec.sizeIncrement || minDeal);
+    const rawSize = decision === "APPROVE_HALF" ? proposal.recommendedSize * 0.5 : proposal.recommendedSize;
+    const size = Math.max(
+      minDeal,
+      Number((Math.floor(rawSize / step) * step).toFixed(4))
+    );
+    const outcome = await this.orchestrator.submitIntent({
+      environment: proposal.environment,
+      accountId: proposal.accountId,
+      instrumentId: inst.instrumentId,
+      origin: "AI_AGENT",
+      strategyId: `COPILOT:${proposal.skillId}`,
+      direction: proposal.direction,
+      orderType: "MARKET",
+      requestedSize: size,
+      stopLoss: proposal.stopLoss > 0 ? proposal.stopLoss : void 0,
+      takeProfit: proposal.takeProfit > 0 ? proposal.takeProfit : void 0,
+      idempotencyKey: `copilot-${proposal.proposalId}`,
+      actor
+    });
+    if (outcome.approved && outcome.command?.state === "RECONCILED") {
+      proposal.status = decision === "APPROVE_HALF" ? "APPROVED_HALF" : "APPROVED";
+      proposal.resolvedAt = (/* @__PURE__ */ new Date()).toISOString();
+      const pos = this.store.state.positions.find(
+        (p) => p.dealId === outcome.command?.dealId && p.status === "OPEN"
+      );
+      if (pos) {
+        createTradeDossier(this.store.state, {
+          positionId: pos.positionId,
+          dealId: pos.dealId,
+          environment: pos.environment,
+          accountId: pos.accountId,
+          brokerEpic: pos.brokerEpic,
+          direction: pos.direction,
+          origin: "AI_AGENT",
+          skillId: proposal.skillId,
+          conflictPolicy: this.getRuntimeState().conflictPolicy ?? "DOMINANT_CONVICTION_SIZE_HAIRCUT",
+          sizeMultiplier: decision === "APPROVE_HALF" ? 0.5 : 1,
+          requestedSize: size,
+          executedPrice: pos.entryPrice,
+          stopLoss: pos.stopLoss,
+          takeProfit: pos.takeProfit,
+          entryRationale: `[CO-PILOT ${decision}] ${proposal.rationale}`,
+          riskChecksSummary: outcome.preflight.checks.map((c) => ({
+            name: c.label,
+            status: c.status,
+            detail: c.detail
+          }))
+        });
+      }
+      this.store.save();
+      return { proposal, executed: true, error: null };
+    }
+    const err = outcome.rejectedReasons.join(" | ") || "Rejected by RiskWarden preflight";
+    this.store.save();
+    return { proposal, executed: false, error: err };
+  }
+  /**
+   * Hard-Coded Risk Firewall independent of AI output.
+   */
+  validateSkillFirewall(params) {
+    const rt = this.getRuntimeState();
+    const nowMs = params.nowMs ?? Date.now();
+    const { decision, account, instrument, spreadPips, newsStatus } = params;
+    if (decision.action === "HOLD") {
+      return {
+        allowed: false,
+        reason: "Cognitive decision is HOLD \u2014 standing down.",
+        approvedSize: 0
+      };
+    }
+    if (!instrument) {
+      return {
+        allowed: false,
+        reason: `Instrument ${decision.symbol} is not synced or unavailable in Capital.com discovery.`,
+        approvedSize: 0
+      };
+    }
+    if (rt.activeSkillId === "usoil_pingpong" && !["OIL_CRUDE", "USOIL", "OIL_BRENT"].includes(instrument.brokerEpic.toUpperCase())) {
+      return {
+        allowed: false,
+        reason: `USOIL Ping-Pong skill is restricted to Crude Oil epics (blocked ${instrument.brokerEpic}).`,
+        approvedSize: 0
+      };
+    }
+    if (newsStatus.isBlocked) {
+      return {
+        allowed: false,
+        reason: newsStatus.reason ?? "Blocked: high-impact economic news blackout window active.",
+        approvedSize: 0
+      };
+    }
+    if (nowMs < rt.cooldownUntilMs) {
+      const remMin = Math.max(1, Math.ceil((rt.cooldownUntilMs - nowMs) / 6e4));
+      return {
+        allowed: false,
+        reason: `Blocked: 2-loss cooldown firewall active (${remMin}m remaining).`,
+        approvedSize: 0
+      };
+    }
+    if (rt.dailyTradesCount >= rt.maxDailyTrades) {
+      return {
+        allowed: false,
+        reason: `Blocked: maximum daily trade quota reached (${rt.maxDailyTrades}).`,
+        approvedSize: 0
+      };
+    }
+    if (account && account.usedMargin > 0 && account.equity > 0) {
+      const marginLevelPct = account.equity / account.usedMargin * 100;
+      if (marginLevelPct < rt.minMarginLevelPct) {
+        return {
+          allowed: false,
+          reason: `Blocked: margin level (${marginLevelPct.toFixed(1)}%) below safe floor (${rt.minMarginLevelPct}%).`,
+          approvedSize: 0
+        };
+      }
+    }
+    if (spreadPips > rt.maxSpreadPips) {
+      return {
+        allowed: false,
+        reason: `Blocked: live spread (${spreadPips.toFixed(1)} Pips) exceeds max ceiling (${rt.maxSpreadPips} Pips).`,
+        approvedSize: 0
+      };
+    }
+    if (decision.filtersStatus.isTrendExplosion && (decision.action === "FLIP_TO_BUY" || decision.action === "FLIP_TO_SELL")) {
+      return {
+        allowed: false,
+        reason: "Blocked: Trend Explosion detector locked counter-trend flip to protect capital.",
+        approvedSize: 0
+      };
+    }
+    const minDeal = Math.max(1e-3, instrument.spec.minDealSize || 0.01);
+    let approvedSize = minDeal;
+    if (rt.lotMode === "COMPOUNDING" && account && account.equity > 0) {
+      const slDist = Math.abs(decision.levels.entryPrice - decision.levels.stopLoss);
+      if (slDist > 0) {
+        const riskCash = account.equity * 0.01;
+        const contractSize = Math.max(1, instrument.spec.contractSize || 1);
+        const raw = riskCash / (slDist * contractSize);
+        const step = Math.max(1e-3, instrument.spec.sizeIncrement || minDeal);
+        const floored = Math.floor(raw / step) * step;
+        approvedSize = Math.max(
+          minDeal,
+          Math.min(instrument.spec.maxDealSize || 100, Number(floored.toFixed(4)))
+        );
+      }
+    }
+    const mult = params.sizeMultiplier ?? 1;
+    if (mult > 0 && mult < 1) {
+      const step = Math.max(1e-3, instrument.spec.sizeIncrement || minDeal);
+      const scaled = Math.floor(approvedSize * mult / step) * step;
+      approvedSize = Math.max(minDeal, Number(scaled.toFixed(4)));
+    }
+    return {
+      allowed: true,
+      reason: "All RiskWarden & Skill Firewall checks passed.",
+      approvedSize
+    };
+  }
+  async evaluateCycle(params) {
+    const rt = this.getRuntimeState();
+    const targetEpic = (params.epic ?? rt.targetEpic ?? "OIL_CRUDE").toUpperCase();
+    const resolution = params.resolution ?? (rt.activeSkillId === "usoil_pingpong" ? "MINUTE" : "MINUTE_15");
+    const inst = this.store.state.instruments.find((i) => i.brokerEpic === targetEpic) ?? (targetEpic === "OIL_CRUDE" ? this.store.state.instruments.find((i) => i.brokerEpic === "USOIL") : void 0);
+    const resolvedEpic = inst?.brokerEpic ?? targetEpic;
+    const quote = this.marketFeed.getQuote(params.environment, resolvedEpic) ?? (params.environment === "PAPER" ? this.marketFeed.getQuote("DEMO", resolvedEpic) : void 0);
+    const candles = params.candlesOverride ?? this.marketFeed.getCandles(params.environment, resolvedEpic, resolution, 3e5) ?? (params.environment === "PAPER" ? this.marketFeed.getCandles("DEMO", resolvedEpic, resolution, 3e5) : null) ?? this.marketFeed.getCandles(params.environment, resolvedEpic, "MINUTE_15", 3e5) ?? [];
+    const account = this.store.state.accounts.find((a) => a.environment === params.environment);
+    const openPos = this.store.state.positions.find(
+      (p) => p.environment === params.environment && p.status === "OPEN" && p.brokerEpic === resolvedEpic
+    );
+    const smc = this.smcDetector.analyze({
+      epic: resolvedEpic,
+      candles,
+      quote,
+      instrument: inst
+    });
+    const newsStatus = this.newsSentinel.checkNewsGuard({
+      epic: resolvedEpic,
+      economicCalendar: this.store.state.economicCalendar
+    });
+    const bid = quote?.bid ?? smc.currentPrice;
+    const ask = quote?.ask ?? (bid > 0 ? bid : smc.currentPrice);
+    const spreadPips = calculateSpreadPips(resolvedEpic, Math.max(0, ask - bid));
+    const marginLevelPct = account && account.usedMargin > 0 && account.equity > 0 ? Number((account.equity / account.usedMargin * 100).toFixed(1)) : null;
+    const currentPips = openPos ? calculatePipsBetweenPrices(
+      resolvedEpic,
+      openPos.entryPrice,
+      openPos.direction === "BUY" ? bid : ask,
+      openPos.direction
+    ) : 0;
+    const brainContext = {
+      skillId: rt.activeSkillId,
+      epic: resolvedEpic,
+      lotMode: rt.lotMode,
+      bid,
+      ask,
+      spreadPips,
+      maxSpreadPips: rt.maxSpreadPips,
+      smc,
+      account: {
+        equity: account?.equity ?? 0,
+        availableMargin: account?.availableMargin ?? 0,
+        usedMargin: account?.usedMargin ?? 0,
+        marginLevelPct
+      },
+      openPosition: openPos ? {
+        direction: openPos.direction,
+        entryPrice: openPos.entryPrice,
+        currentPips,
+        stopLoss: openPos.stopLoss,
+        takeProfit: openPos.takeProfit
+      } : null,
+      isNewsWindow: newsStatus.isBlocked
+    };
+    const useGemini = params.preferGemini === true && this.geminiBrain.isConfigured();
+    let decision;
+    if (useGemini) {
+      if (this.aiGatekeeper.isFallbackActive()) {
+        rt.aiGatekeeperMode = "FALLBACK_QUANT";
+        rt.aiFallbackUntilMs = this.aiGatekeeper.getFallbackUntilMs();
+        decision = ATIEDeterministicQuant.evaluate(brainContext, {
+          providerTag: "ATIE_DETERMINISTIC_QUANT (FALLBACK_1H)",
+          reasonPrefix: "[Auto-Fallback \u2014 Local ATIE Quant] "
+        });
+      } else {
+        const gate = this.aiGatekeeper.shouldCallAi(brainContext, rt.maxSpreadPips);
+        if (!gate.allowed) {
+          rt.aiGatekeeperMode = "LOCAL_PREFILTER";
+          rt.aiFallbackUntilMs = this.aiGatekeeper.getFallbackUntilMs();
+          decision = {
+            skillId: brainContext.skillId,
+            symbol: brainContext.epic,
+            waveDirection: "WAIT",
+            action: "HOLD",
+            lotMode: brainContext.lotMode,
+            confidenceScore: 0,
+            levels: { entryPrice: 0, stopLoss: 0, takeProfit: 0, expectedPips: 0, slPips: 0 },
+            filtersStatus: {
+              spreadPips,
+              isSpreadValid: spreadPips <= rt.maxSpreadPips,
+              isTrendExplosion: smc.pivots.isTrendExplosion,
+              isNewsWindow: newsStatus.isBlocked,
+              marginLevelPct
+            },
+            rationale: gate.reason,
+            providerUsed: "LOCAL_AI_GATEKEEPER",
+            evaluatedAt: (/* @__PURE__ */ new Date()).toISOString()
+          };
+        } else {
+          try {
+            decision = await this.geminiBrain.evaluateMarket(brainContext);
+            rt.aiGatekeeperMode = "GEMINI_ARMED";
+            rt.aiFallbackUntilMs = this.aiGatekeeper.getFallbackUntilMs();
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err ?? "");
+            const isQuota429 = err instanceof GeminiApiError && err.httpStatus === 429 || msg.includes("429") || msg.toUpperCase().includes("RESOURCE_EXHAUSTED");
+            if (isQuota429) {
+              const untilMs = this.aiGatekeeper.triggerFallback(3600);
+              rt.aiGatekeeperMode = "FALLBACK_QUANT";
+              rt.aiFallbackUntilMs = untilMs;
+              this.store.appendAudit({
+                actor: params.actor,
+                domain: "STRATEGY",
+                environment: params.environment,
+                action: "AI_429_AUTO_FALLBACK",
+                correlationId: `ai-fallback-${Date.now()}`,
+                summary: `Gemini 429 RESOURCE_EXHAUSTED detected \u2014 activated ATIEDeterministicQuant fallback for 60 minutes until ${new Date(
+                  untilMs
+                ).toISOString()}`
+              });
+              decision = ATIEDeterministicQuant.evaluate(brainContext, {
+                providerTag: "ATIE_DETERMINISTIC_QUANT (429_AUTO_FALLBACK)",
+                reasonPrefix: "[Auto-Fallback 429 -> ATIE Quant 1h] "
+              });
+            } else {
+              throw err;
+            }
+          }
+        }
+      }
+    } else {
+      rt.aiGatekeeperMode = this.aiGatekeeper.isFallbackActive() ? "FALLBACK_QUANT" : "LOCAL_PREFILTER";
+      rt.aiFallbackUntilMs = this.aiGatekeeper.getFallbackUntilMs();
+      decision = await this.deterministicBrain.evaluateMarket(brainContext);
+    }
+    const allSkills = this.listSkills();
+    const activeSkillMeta = allSkills.find((s) => s.skillId === rt.activeSkillId);
+    const candidates = [
+      {
+        skillId: rt.activeSkillId,
+        agentName: decision.providerUsed,
+        horizon: activeSkillMeta?.horizon ?? "SCALP",
+        action: decision.action,
+        confidenceScore: decision.confidenceScore,
+        entryPrice: decision.levels.entryPrice,
+        stopLoss: decision.levels.stopLoss,
+        takeProfit: decision.levels.takeProfit,
+        rationale: decision.rationale
+      }
+    ];
+    if (!rt.laserFocusActive) {
+      for (const peer of allSkills) {
+        if (peer.skillId === rt.activeSkillId || peer.autonomyMode === "OFF" || peer.quarantined) {
+          continue;
+        }
+        const peerEval = ATIEDeterministicQuant.evaluate({
+          ...brainContext,
+          skillId: peer.skillId,
+          lotMode: peer.lotMode,
+          maxSpreadPips: peer.parameters.maxSpreadPips
+        });
+        if (peerEval.action !== "HOLD") {
+          candidates.push({
+            skillId: peer.skillId,
+            agentName: `PeerSkill:${peer.skillId}`,
+            horizon: peer.horizon,
+            action: peerEval.action,
+            confidenceScore: peerEval.confidenceScore,
+            entryPrice: peerEval.levels.entryPrice,
+            stopLoss: peerEval.levels.stopLoss,
+            takeProfit: peerEval.levels.takeProfit,
+            rationale: peerEval.rationale
+          });
+        }
+      }
+    }
+    const derivedRegime = newsStatus.isBlocked ? "EVENT_DRIVEN" : smc.pivots.isTrendExplosion ? "HIGH_VOLATILITY" : smc.pivots.consecutiveDirection === "BULL" ? "TRENDING_UP" : smc.pivots.consecutiveDirection === "BEAR" ? "TRENDING_DOWN" : "RANGE_BOUND";
+    const synthFlow = this.marketFeed.getSyntheticFlow?.(params.environment, resolvedEpic);
+    const adjudication = ConflictAdjudicator.adjudicate({
+      environment: params.environment,
+      epic: resolvedEpic,
+      regime: derivedRegime,
+      isNewsWindow: newsStatus.isBlocked,
+      isTrendExplosion: smc.pivots.isTrendExplosion,
+      laserFocusActive: Boolean(rt.laserFocusActive),
+      requestedPolicy: rt.conflictPolicy ?? "DOMINANT_CONVICTION_SIZE_HAIRCUT",
+      candidates,
+      skillsMetadata: allSkills,
+      synthCvd: synthFlow?.synthCvd,
+      referenceFeeds: this.referenceFeedProvider ? this.referenceFeedProvider() : []
+    });
+    rt.lastAdjudication = adjudication;
+    if (adjudication.deadbandBlocked && decision.action !== "HOLD") {
+      decision = {
+        ...decision,
+        action: "HOLD",
+        waveDirection: "WAIT",
+        rationale: `${decision.rationale} | Adjudicator stand-down: ${adjudication.stageNotes.stage4PolicyResolution}`
+      };
+    }
+    const firewall = this.validateSkillFirewall({
+      decision,
+      account,
+      instrument: inst,
+      spreadPips,
+      newsStatus,
+      sizeMultiplier: adjudication.sizeMultiplier || 1
+    });
+    let executed = false;
+    let executionError = null;
+    const autonomyMode = activeSkillMeta?.autonomyMode ?? "AUTO";
+    if (params.executeSignal && firewall.allowed && inst && account) {
+      if (autonomyMode === "OFF") {
+        executionError = `Skill ${rt.activeSkillId} autonomy mode is OFF \u2014 execution skipped.`;
+      } else if (autonomyMode === "SHADOW") {
+        executionError = `Skill ${rt.activeSkillId} in SHADOW mode \u2014 thesis logged without broker submission.`;
+      } else if (autonomyMode === "CO_PILOT") {
+        const dir = decision.action === "BUY" || decision.action === "FLIP_TO_BUY" ? "BUY" : "SELL";
+        if (!this.store.state.coPilotProposals) this.store.state.coPilotProposals = [];
+        const proposal = {
+          proposalId: `cp-${crypto12.randomBytes(4).toString("hex")}`,
+          environment: params.environment,
+          accountId: account.accountId,
+          epic: resolvedEpic,
+          skillId: rt.activeSkillId,
+          direction: dir,
+          recommendedSize: firewall.approvedSize,
+          entryPrice: decision.levels.entryPrice,
+          stopLoss: decision.levels.stopLoss,
+          takeProfit: decision.levels.takeProfit,
+          confidenceScore: decision.confidenceScore,
+          rationale: decision.rationale,
+          status: "PENDING",
+          createdAt: (/* @__PURE__ */ new Date()).toISOString()
+        };
+        this.store.state.coPilotProposals.unshift(proposal);
+        if (this.store.state.coPilotProposals.length > 50) {
+          this.store.state.coPilotProposals.length = 50;
+        }
+        if (this.telegram?.isEnabled()) {
+          void this.telegram.notifyCoPilotProposal(proposal);
+        }
+        executionError = `CO-PILOT approval required (Proposal ${proposal.proposalId} queued).`;
+      } else {
+        try {
+          if ((decision.action === "FLIP_TO_BUY" || decision.action === "FLIP_TO_SELL") && openPos) {
+            const closedPos = await this.riskEngine.closePosition(
+              openPos.positionId,
+              `ATHEER Skill (${rt.activeSkillId})`
+            );
+            if (closedPos.status !== "CLOSED") {
+              throw new Error("Existing position close pending reconciliation before flip leg");
+            }
+            const flipExitPrice = openPos.direction === "BUY" ? bid : ask;
+            const legPips = calculatePipsBetweenPrices(
+              resolvedEpic,
+              openPos.entryPrice,
+              flipExitPrice,
+              openPos.direction
+            );
+            this.recordClosedTradeOutcome({
+              epic: resolvedEpic,
+              pipsEarned: legPips,
+              realizedPnl: closedPos.realizedPnl ?? legPips,
+              reason: "Atomic Ping-Pong Flip",
+              positionId: openPos.positionId
+            });
+          }
+          const dir = decision.action === "BUY" || decision.action === "FLIP_TO_BUY" ? "BUY" : "SELL";
+          const outcome = await this.orchestrator.submitIntent({
+            environment: params.environment,
+            accountId: account.accountId,
+            instrumentId: inst.instrumentId,
+            origin: "AI_AGENT",
+            strategyId: `SKILL:${rt.activeSkillId}`,
+            direction: dir,
+            orderType: "MARKET",
+            requestedSize: firewall.approvedSize,
+            stopLoss: decision.levels.stopLoss > 0 ? decision.levels.stopLoss : void 0,
+            takeProfit: decision.levels.takeProfit > 0 ? decision.levels.takeProfit : void 0,
+            autoResizeToRecommended: rt.lotMode === "COMPOUNDING",
+            idempotencyKey: `skill-${rt.activeSkillId}-${resolvedEpic}-${Date.now()}-${crypto12.randomBytes(2).toString("hex")}`,
+            actor: params.actor
+          });
+          if (outcome.approved && outcome.command?.state === "RECONCILED") {
+            executed = true;
+            const openedPos = this.store.state.positions.find(
+              (p) => p.dealId === outcome.command?.dealId && p.status === "OPEN"
+            );
+            if (openedPos) {
+              createTradeDossier(this.store.state, {
+                positionId: openedPos.positionId,
+                dealId: openedPos.dealId,
+                environment: openedPos.environment,
+                accountId: openedPos.accountId,
+                brokerEpic: openedPos.brokerEpic,
+                direction: openedPos.direction,
+                origin: "AI_AGENT",
+                skillId: rt.activeSkillId,
+                conflictPolicy: adjudication.policyApplied,
+                sizeMultiplier: adjudication.sizeMultiplier,
+                requestedSize: outcome.finalSize,
+                executedPrice: openedPos.entryPrice,
+                stopLoss: openedPos.stopLoss,
+                takeProfit: openedPos.takeProfit,
+                entrySpreadPips: spreadPips,
+                entryRationale: decision.rationale,
+                adjudicationSnapshot: adjudication,
+                suppressedTheses: adjudication.suppressedTheses,
+                riskChecksSummary: outcome.preflight.checks.map((c) => ({
+                  name: c.label,
+                  status: c.status,
+                  detail: c.detail
+                }))
+              });
+            }
+            if (this.telegram?.isEnabled()) {
+              void this.telegram.notifyTradeOpened({
+                symbol: resolvedEpic,
+                direction: dir,
+                entryPrice: decision.levels.entryPrice,
+                stopLoss: decision.levels.stopLoss || null,
+                takeProfit: decision.levels.takeProfit || null,
+                size: outcome.finalSize,
+                isFlip: decision.action === "FLIP_TO_BUY" || decision.action === "FLIP_TO_SELL"
+              });
+            }
+          } else {
+            executionError = outcome.rejectedReasons.join(" | ") || "Rejected by Central Risk Policy";
+          }
+        } catch (err) {
+          executionError = err instanceof Error ? err.message : "Skill order execution failed";
+        }
+      }
+    }
+    rt.lastAiReasoning = executionError ? `${decision.rationale} (${executionError})` : firewall.allowed ? decision.rationale : `${decision.rationale} \u2014 ${firewall.reason}`;
+    rt.lastDecisionAction = decision.action;
+    rt.lastDecisionExecuted = executed;
+    rt.lastSmcSummary = smc;
+    rt.lastNewsGuardStatus = newsStatus;
+    rt.lastEvaluatedAt = decision.evaluatedAt;
+    rt.lastProviderUsed = decision.providerUsed;
+    this.store.save();
+    return {
+      decision,
+      firewall,
+      executed,
+      executionError,
+      runtime: rt
+    };
+  }
+  /**
+   * Monitors open positions on live market ticks for Ping-Pong Quick Break-Even (+10 Pips)
+   * and 20-minute flat scalp Time-Based Exit.
+   */
+  async monitorPingPongTick(environment, epic) {
+    const rt = this.getRuntimeState();
+    const isPingPong = rt.activeSkillId === "usoil_pingpong";
+    const throttleKey = `${environment}:${epic}`;
+    const nowMs = Date.now();
+    if (nowMs - (this.lastTickMonitorMs.get(throttleKey) ?? 0) < 3e3) return;
+    this.lastTickMonitorMs.set(throttleKey, nowMs);
+    const openForEpic = this.store.state.positions.filter(
+      (p) => p.environment === environment && p.status === "OPEN" && p.brokerEpic === epic
+    );
+    if (openForEpic.length === 0) return;
+    const quote = this.marketFeed.getQuote(environment, epic);
+    if (!quote || quote.quality !== "VALID") return;
+    const spreadRaw = Math.max(0, quote.ask - quote.bid);
+    for (const pos of openForEpic) {
+      if (this.inFlightMonitor.has(pos.positionId)) continue;
+      this.inFlightMonitor.add(pos.positionId);
+      try {
+        const currentPrice = pos.direction === "BUY" ? quote.bid : quote.ask;
+        const currentPips = calculatePipsBetweenPrices(
+          epic,
+          pos.entryPrice,
+          currentPrice,
+          pos.direction
+        );
+        const openedMs = Date.parse(pos.openedAt) || nowMs;
+        const elapsedMinutes = (nowMs - openedMs) / 6e4;
+        const beTriggerPips = isPingPong ? 10 : 20;
+        if (!this.breakEvenMarked.has(pos.positionId) && currentPips >= beTriggerPips) {
+          const beSl = Number(
+            (pos.direction === "BUY" ? pos.entryPrice + spreadRaw : pos.entryPrice - spreadRaw).toFixed(4)
+          );
+          const strictlyTighter = pos.stopLoss === null || (pos.direction === "BUY" ? beSl > pos.stopLoss : beSl < pos.stopLoss);
+          if (strictlyTighter) {
+            try {
+              await this.riskEngine.amendPosition(
+                pos.positionId,
+                beSl,
+                pos.takeProfit,
+                `ATHEER Skill Break-Even (${rt.activeSkillId})`,
+                { preventLoosening: true }
+              );
+              this.breakEvenMarked.add(pos.positionId);
+              rt.lastAiReasoning = `Break-Even Secured: moved ${epic} stop-loss to entry + spread (${beSl}) after +${currentPips} Pips.`;
+              appendDossierSupervisionEvent(this.store.state, {
+                positionId: pos.positionId,
+                action: "BREAK_EVEN_SECURED",
+                detail: `Moved SL to ${beSl} after +${currentPips} Pips`
+              });
+              if (this.telegram?.isEnabled()) {
+                void this.telegram.notifyBreakEven(epic, beSl, currentPips);
+              }
+              this.store.save();
+            } catch {
+            }
+          }
+        }
+        if (isPingPong && rt.isBotActive && elapsedMinutes >= 20 && Math.abs(currentPips) < 5) {
+          try {
+            const closed = await this.riskEngine.closePosition(
+              pos.positionId,
+              "ATHEER Skill Time-Based Exit (20m stalled)"
+            );
+            if (closed.status === "CLOSED") {
+              this.recordClosedTradeOutcome({
+                epic,
+                pipsEarned: currentPips,
+                realizedPnl: closed.realizedPnl ?? currentPips,
+                reason: "Time-Based Exit (20m stalled < 5 pips)",
+                positionId: pos.positionId
+              });
+              rt.lastAiReasoning = `Time-Based Exit: closed stalled ${epic} scalp after 20m to release margin (${currentPips >= 0 ? "+" : ""}${currentPips} Pips).`;
+              this.store.save();
+            }
+          } catch {
+          }
+        }
+      } finally {
+        this.inFlightMonitor.delete(pos.positionId);
+      }
+    }
+  }
+};
+
+// server/store.ts
+import crypto14 from "crypto";
+import fs3 from "fs";
+import path3 from "path";
 
 // server/authorizationService.ts
-import crypto9 from "crypto";
+import crypto13 from "crypto";
 var AGREEMENT_TITLE = "ATHEER Trading Pro \u2014 Owner Trading Authorization & AI Execution Consent Agreement";
 var AGREEMENT_VERSION = "1.0.0";
 var AGREEMENT_DISCLOSURE_TEXT = `1. OWNER AUTHORIZATION & SYSTEM SCOPE
@@ -7585,7 +12339,7 @@ function createInitialAuthorizationAgreement(params) {
   const revDemo = params.riskPolicyRevisions?.DEMO ?? 1;
   const revLive = params.riskPolicyRevisions?.LIVE ?? 1;
   return {
-    agreementId: `AUTH-AGR-${crypto9.randomBytes(4).toString("hex").toUpperCase()}`,
+    agreementId: `AUTH-AGR-${crypto13.randomBytes(4).toString("hex").toUpperCase()}`,
     agreementVersion: AGREEMENT_VERSION,
     title: AGREEMENT_TITLE,
     ownerIdentity: params.ownerIdentity || "Project Owner",
@@ -7601,7 +12355,7 @@ function createInitialAuthorizationAgreement(params) {
     disclosureText: AGREEMENT_DISCLOSURE_TEXT,
     history: [
       {
-        eventId: `agr-ev-${crypto9.randomBytes(4).toString("hex")}`,
+        eventId: `agr-ev-${crypto13.randomBytes(4).toString("hex")}`,
         timestamp: nowIso,
         action: "ACCEPTED",
         actor: params.ownerIdentity || "Project Owner",
@@ -7614,25 +12368,25 @@ function createInitialAuthorizationAgreement(params) {
 }
 
 // server/store.ts
-var DATA_DIR2 = path2.resolve(process.cwd(), ".data");
-var STATE_FILE = path2.join(DATA_DIR2, "atheer-state.json");
-var VAULT_FILE = path2.join(DATA_DIR2, "atheer-vault.enc");
-var KEY_FILE = path2.join(DATA_DIR2, "atheer-master.key");
+var DATA_DIR2 = path3.resolve(process.cwd(), ".data");
+var STATE_FILE = path3.join(DATA_DIR2, "atheer-state.json");
+var VAULT_FILE = path3.join(DATA_DIR2, "atheer-vault.enc");
+var KEY_FILE = path3.join(DATA_DIR2, "atheer-master.key");
 function ensureDataDir() {
-  if (!fs2.existsSync(DATA_DIR2)) {
-    fs2.mkdirSync(DATA_DIR2, { recursive: true, mode: 448 });
+  if (!fs3.existsSync(DATA_DIR2)) {
+    fs3.mkdirSync(DATA_DIR2, { recursive: true, mode: 448 });
   }
 }
 function getVaultKey() {
   if (process.env.ATHEER_VAULT_SECRET) {
-    return crypto10.createHash("sha256").update(process.env.ATHEER_VAULT_SECRET).digest();
+    return crypto14.createHash("sha256").update(process.env.ATHEER_VAULT_SECRET).digest();
   }
   ensureDataDir();
-  if (fs2.existsSync(KEY_FILE)) {
-    return Buffer.from(fs2.readFileSync(KEY_FILE, "utf8").trim(), "hex");
+  if (fs3.existsSync(KEY_FILE)) {
+    return Buffer.from(fs3.readFileSync(KEY_FILE, "utf8").trim(), "hex");
   }
-  const key = crypto10.randomBytes(32);
-  fs2.writeFileSync(KEY_FILE, key.toString("hex"), { mode: 384 });
+  const key = crypto14.randomBytes(32);
+  fs3.writeFileSync(KEY_FILE, key.toString("hex"), { mode: 384 });
   return key;
 }
 function buildSeedStrategies() {
@@ -8494,6 +13248,7 @@ function createInitialState() {
     signals: [],
     orders: [],
     positions: [],
+    ledgerTransactions: [],
     outboxCommands: [],
     idempotencyRecords: {},
     lastIntelligenceCycle: null,
@@ -8693,6 +13448,7 @@ function createInitialState() {
       maxConcurrentPositions: 3,
       cooldownMinutes: 15,
       monitoredEpics: [],
+      automatedEpicsByEnv: { PAPER: [], DEMO: [], LIVE: [] },
       lastScanAt: null,
       recentDecisions: []
     },
@@ -8701,6 +13457,30 @@ function createInitialState() {
       ownerIdentity: "Project Owner",
       riskPolicyRevisions: { DEMO: 1, LIVE: 1 }
     }),
+    skillRuntime: {
+      activeSkillId: "usoil_pingpong",
+      targetEpic: "OIL_CRUDE",
+      lotMode: "FIXED_MIN_LOT",
+      isBotActive: false,
+      laserFocusActive: false,
+      conflictPolicy: "DOMINANT_CONVICTION_SIZE_HAIRCUT",
+      dailyPipsCollected: 0,
+      dailyTradesCount: 0,
+      consecutiveLosses: 0,
+      cooldownUntilMs: 0,
+      maxDailyTrades: 50,
+      maxSpreadPips: 5.5,
+      minMarginLevelPct: 150,
+      dailyLossCapPct: 2.5,
+      dailyDateKey: nowIso.slice(0, 10),
+      lastAiReasoning: "System ready \u2014 USOIL Ping-Pong wave skill awaiting evaluation or activation.",
+      lastDecisionAction: "HOLD",
+      lastDecisionExecuted: false,
+      lastSmcSummary: null,
+      lastNewsGuardStatus: null,
+      lastAdjudication: null,
+      lastEvaluatedAt: null
+    },
     positionSupervisionConfig: {
       enabled: true,
       autoAdjustProtection: true,
@@ -8711,7 +13491,11 @@ function createInitialState() {
       volatilitySpikeMultiplier: 1.85
     },
     positionSupervisionEvents: [],
-    activeTradeDecisions: []
+    activeTradeDecisions: [],
+    glBatches: [],
+    tradeDossiers: [],
+    coPilotProposals: [],
+    skillAutonomyOverrides: {}
   };
 }
 var StateStore = class {
@@ -8724,15 +13508,15 @@ var StateStore = class {
       return;
     }
     ensureDataDir();
-    if (fs2.existsSync(this.stateFilePath)) {
+    if (fs3.existsSync(this.stateFilePath)) {
       try {
-        const raw = fs2.readFileSync(this.stateFilePath, "utf8");
+        const raw = fs3.readFileSync(this.stateFilePath, "utf8");
         this.state = JSON.parse(raw);
         this.sanitizeLegacySimulatedState();
       } catch (err) {
         const quarantinePath = `${this.stateFilePath}.corrupt.${Date.now()}.json`;
         try {
-          fs2.renameSync(this.stateFilePath, quarantinePath);
+          fs3.renameSync(this.stateFilePath, quarantinePath);
         } catch {
         }
         this.state = createInitialState();
@@ -8744,7 +13528,7 @@ var StateStore = class {
           status: "OPEN",
           environment: "SYSTEM",
           title: "Corrupt State File Quarantined",
-          summary: `State file failed integrity parsing (${reason}); quarantined to ${path2.basename(quarantinePath)} and reinitialized clean.`,
+          summary: `State file failed integrity parsing (${reason}); quarantined to ${path3.basename(quarantinePath)} and reinitialized clean.`,
           blocksNewEntries: false,
           owner: "System Guard",
           createdAt: (/* @__PURE__ */ new Date()).toISOString(),
@@ -8755,7 +13539,7 @@ var StateStore = class {
           severity: "CRITICAL",
           environment: "SYSTEM",
           title: "State File Quarantined",
-          message: `Quarantined corrupt state snapshot to ${path2.basename(quarantinePath)}.`
+          message: `Quarantined corrupt state snapshot to ${path3.basename(quarantinePath)}.`
         });
         this.appendAudit({
           actor: "System Guard",
@@ -8763,7 +13547,7 @@ var StateStore = class {
           environment: "GLOBAL",
           action: "CORRUPT_STATE_QUARANTINED",
           correlationId: `quar-${Date.now()}`,
-          summary: `Quarantined corrupt state file to ${path2.basename(quarantinePath)} (${reason})`
+          summary: `Quarantined corrupt state file to ${path3.basename(quarantinePath)} (${reason})`
         });
         this.save();
       }
@@ -9001,9 +13785,37 @@ var StateStore = class {
         maxConcurrentPositions: 3,
         cooldownMinutes: 15,
         monitoredEpics: [],
+        automatedEpicsByEnv: { PAPER: [], DEMO: [], LIVE: [] },
         lastScanAt: null,
         recentDecisions: []
       };
+      changed = true;
+    }
+    if (!s.atieConfig.automatedEpicsByEnv) {
+      const legacyMonitored = Array.isArray(s.atieConfig.monitoredEpics) ? Array.from(
+        new Set(
+          s.atieConfig.monitoredEpics.map((e) => String(e).trim().toUpperCase()).filter(Boolean)
+        )
+      ) : [];
+      s.atieConfig.automatedEpicsByEnv = {
+        PAPER: s.activeEnvironment === "PAPER" ? legacyMonitored : [],
+        DEMO: s.activeEnvironment === "DEMO" ? legacyMonitored : [],
+        LIVE: s.activeEnvironment === "LIVE" ? legacyMonitored : []
+      };
+      changed = true;
+    } else {
+      for (const envKey of ["PAPER", "DEMO", "LIVE"]) {
+        const rawList = s.atieConfig.automatedEpicsByEnv[envKey];
+        const normList = Array.isArray(rawList) ? Array.from(new Set(rawList.map((e) => String(e).trim().toUpperCase()).filter(Boolean))) : [];
+        if (!Array.isArray(rawList) || normList.length !== rawList.length || normList.some((ep, idx) => ep !== rawList[idx])) {
+          s.atieConfig.automatedEpicsByEnv[envKey] = normList;
+          changed = true;
+        }
+      }
+    }
+    const activeEnvUniverse = s.atieConfig.automatedEpicsByEnv[s.activeEnvironment] ?? [];
+    if (!Array.isArray(s.atieConfig.monitoredEpics) || s.atieConfig.monitoredEpics.length !== activeEnvUniverse.length || activeEnvUniverse.some((ep, idx) => ep !== s.atieConfig.monitoredEpics[idx])) {
+      s.atieConfig.monitoredEpics = [...activeEnvUniverse];
       changed = true;
     }
     if ((s.policyMigrationVersion ?? 1) < 2) {
@@ -9093,6 +13905,10 @@ var StateStore = class {
       s.policyMigrationVersion = 6;
       changed = true;
     }
+    if (!s.ledgerTransactions) {
+      s.ledgerTransactions = [];
+      changed = true;
+    }
     if (!s.outboxCommands) {
       s.outboxCommands = [];
       changed = true;
@@ -9147,6 +13963,70 @@ var StateStore = class {
       s.atieConfig.activeTradeManagementEnabled = true;
       changed = true;
     }
+    if (!s.skillRuntime) {
+      s.skillRuntime = {
+        activeSkillId: "usoil_pingpong",
+        targetEpic: "OIL_CRUDE",
+        lotMode: "FIXED_MIN_LOT",
+        isBotActive: false,
+        laserFocusActive: false,
+        conflictPolicy: "DOMINANT_CONVICTION_SIZE_HAIRCUT",
+        dailyPipsCollected: 0,
+        dailyTradesCount: 0,
+        consecutiveLosses: 0,
+        cooldownUntilMs: 0,
+        maxDailyTrades: 50,
+        maxSpreadPips: 5.5,
+        minMarginLevelPct: 150,
+        dailyLossCapPct: 2.5,
+        dailyDateKey: nowIso.slice(0, 10),
+        lastAiReasoning: "System ready \u2014 USOIL Ping-Pong wave skill awaiting evaluation or activation.",
+        lastDecisionAction: "HOLD",
+        lastDecisionExecuted: false,
+        lastSmcSummary: null,
+        lastNewsGuardStatus: null,
+        lastAdjudication: null,
+        lastEvaluatedAt: null
+      };
+      changed = true;
+    } else {
+      if (s.skillRuntime.activeSkillId === "usoil_pingpong" && s.skillRuntime.maxSpreadPips === 3.5) {
+        s.skillRuntime.maxSpreadPips = 5.5;
+        changed = true;
+      }
+      if (!s.skillRuntime.conflictPolicy) {
+        s.skillRuntime.conflictPolicy = "DOMINANT_CONVICTION_SIZE_HAIRCUT";
+        changed = true;
+      }
+      if (s.skillRuntime.laserFocusActive === void 0) {
+        s.skillRuntime.laserFocusActive = false;
+        changed = true;
+      }
+      if (s.skillRuntime.lastAdjudication === void 0) {
+        s.skillRuntime.lastAdjudication = null;
+        changed = true;
+      }
+      if (/[\u0600-\u06FF]/.test(s.skillRuntime.lastAiReasoning || "")) {
+        s.skillRuntime.lastAiReasoning = "System ready \u2014 USOIL Ping-Pong wave skill synchronized to English canonical mode.";
+        changed = true;
+      }
+    }
+    if (!s.glBatches) {
+      s.glBatches = [];
+      changed = true;
+    }
+    if (!s.tradeDossiers) {
+      s.tradeDossiers = [];
+      changed = true;
+    }
+    if (!s.coPilotProposals) {
+      s.coPilotProposals = [];
+      changed = true;
+    }
+    if (!s.skillAutonomyOverrides) {
+      s.skillAutonomyOverrides = {};
+      changed = true;
+    }
     if (this.ensureStrategyQualifications()) {
       changed = true;
     }
@@ -9158,21 +14038,21 @@ var StateStore = class {
     if (this.memoryOnly) return;
     ensureDataDir();
     const tmp = `${this.stateFilePath}.tmp`;
-    fs2.writeFileSync(tmp, JSON.stringify(this.state, null, 2), { mode: 384 });
-    fs2.renameSync(tmp, this.stateFilePath);
+    fs3.writeFileSync(tmp, JSON.stringify(this.state, null, 2), { mode: 384 });
+    fs3.renameSync(tmp, this.stateFilePath);
   }
   saveCredentials(environment, creds) {
     ensureDataDir();
     const key = getVaultKey();
-    const iv = crypto10.randomBytes(12);
-    const cipher = crypto10.createCipheriv("aes-256-gcm", key, iv);
+    const iv = crypto14.randomBytes(12);
+    const cipher = crypto14.createCipheriv("aes-256-gcm", key, iv);
     const plaintext = JSON.stringify(creds);
     const encrypted = Buffer.concat([cipher.update(plaintext, "utf8"), cipher.final()]);
     const tag = cipher.getAuthTag();
     let vault = {};
-    if (fs2.existsSync(VAULT_FILE)) {
+    if (fs3.existsSync(VAULT_FILE)) {
       try {
-        vault = JSON.parse(fs2.readFileSync(VAULT_FILE, "utf8"));
+        vault = JSON.parse(fs3.readFileSync(VAULT_FILE, "utf8"));
       } catch {
         vault = {};
       }
@@ -9182,7 +14062,7 @@ var StateStore = class {
       tag: tag.toString("hex"),
       data: encrypted.toString("hex")
     };
-    fs2.writeFileSync(VAULT_FILE, JSON.stringify(vault, null, 2), { mode: 384 });
+    fs3.writeFileSync(VAULT_FILE, JSON.stringify(vault, null, 2), { mode: 384 });
   }
   loadCredentials(environment) {
     if (environment === "DEMO" && process.env.CAPITAL_DEMO_API_KEY && process.env.CAPITAL_DEMO_IDENTIFIER && process.env.CAPITAL_DEMO_PASSWORD) {
@@ -9199,13 +14079,13 @@ var StateStore = class {
         password: process.env.CAPITAL_LIVE_PASSWORD
       };
     }
-    if (!fs2.existsSync(VAULT_FILE)) return null;
+    if (!fs3.existsSync(VAULT_FILE)) return null;
     try {
-      const vault = JSON.parse(fs2.readFileSync(VAULT_FILE, "utf8"));
+      const vault = JSON.parse(fs3.readFileSync(VAULT_FILE, "utf8"));
       const entry = vault[environment];
       if (!entry) return null;
       const key = getVaultKey();
-      const decipher = crypto10.createDecipheriv(
+      const decipher = crypto14.createDecipheriv(
         "aes-256-gcm",
         key,
         Buffer.from(entry.iv, "hex")
@@ -9221,11 +14101,11 @@ var StateStore = class {
     }
   }
   deleteCredentials(environment) {
-    if (!fs2.existsSync(VAULT_FILE)) return;
+    if (!fs3.existsSync(VAULT_FILE)) return;
     try {
-      const vault = JSON.parse(fs2.readFileSync(VAULT_FILE, "utf8"));
+      const vault = JSON.parse(fs3.readFileSync(VAULT_FILE, "utf8"));
       delete vault[environment];
-      fs2.writeFileSync(VAULT_FILE, JSON.stringify(vault, null, 2), { mode: 384 });
+      fs3.writeFileSync(VAULT_FILE, JSON.stringify(vault, null, 2), { mode: 384 });
     } catch {
     }
   }
@@ -9234,7 +14114,7 @@ var StateStore = class {
     const prevHash = latest?.hash ?? "GENESIS";
     const nextSequence = (latest?.sequence ?? this.state.auditLog.length) + 1;
     const baseRecord = {
-      auditId: `aud-${crypto10.randomBytes(4).toString("hex")}`,
+      auditId: `aud-${crypto14.randomBytes(4).toString("hex")}`,
       sequence: nextSequence,
       timestamp: (/* @__PURE__ */ new Date()).toISOString(),
       ...event,
@@ -9252,7 +14132,7 @@ var StateStore = class {
   }
   pushNotification(item) {
     const n = {
-      notificationId: `notif-${crypto10.randomBytes(4).toString("hex")}`,
+      notificationId: `notif-${crypto14.randomBytes(4).toString("hex")}`,
       createdAt: (/* @__PURE__ */ new Date()).toISOString(),
       acknowledged: false,
       ...item
@@ -9278,15 +14158,178 @@ var StateStore = class {
   }
 };
 
+// server/telegramNotifier.ts
+var TelegramNotifier = class {
+  constructor(botToken, chatId) {
+    this.lastSentAt = null;
+    this.lastCommandAt = null;
+    this.lastCommandText = null;
+    this.handlers = null;
+    this.botToken = (botToken ?? process.env.TELEGRAM_BOT_TOKEN ?? "").trim();
+    this.chatId = (chatId ?? process.env.TELEGRAM_CHAT_ID ?? "").trim();
+  }
+  registerCommandHandlers(handlers) {
+    this.handlers = handlers;
+  }
+  isEnabled() {
+    return this.botToken.length > 0 && this.chatId.length > 0;
+  }
+  getStatus() {
+    return {
+      enabled: this.isEnabled(),
+      lastSentAt: this.lastSentAt,
+      lastCommandAt: this.lastCommandAt,
+      lastCommandText: this.lastCommandText
+    };
+  }
+  async sendMessage(text, replyMarkup) {
+    if (!this.isEnabled()) return { ok: false, messageId: null };
+    const url = `https://api.telegram.org/bot${encodeURIComponent(this.botToken)}/sendMessage`;
+    try {
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 4500);
+      const res = await fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          chat_id: this.chatId,
+          text,
+          parse_mode: "HTML",
+          disable_web_page_preview: true,
+          ...replyMarkup ? { reply_markup: replyMarkup } : {}
+        }),
+        signal: controller.signal
+      });
+      clearTimeout(timeout);
+      if (!res.ok) return { ok: false, messageId: null };
+      this.lastSentAt = (/* @__PURE__ */ new Date()).toISOString();
+      const body = await res.json().catch(() => null);
+      return { ok: true, messageId: body?.result?.message_id ?? null };
+    } catch {
+      return { ok: false, messageId: null };
+    }
+  }
+  async notifyTradeOpened(params) {
+    const label = params.isFlip ? "ATOMIC FLIP EXECUTED" : "POSITION OPENED";
+    const envTag = params.environment ? ` [${params.environment}]` : "";
+    const msg = [
+      `<b>ATHEER PRO${envTag} \u2014 ${label}</b>`,
+      `<b>Symbol:</b> <code>${params.symbol}</code>`,
+      `<b>Side:</b> <b>${params.direction}</b> \xB7 <b>Size:</b> <code>${params.size}</code>`,
+      `<b>Entry:</b> <code>${params.entryPrice}</code>`,
+      `<b>Stop Loss:</b> <code>${params.stopLoss ?? "N/A"}</code> \xB7 <b>Take Profit:</b> <code>${params.takeProfit ?? "N/A"}</code>`,
+      params.rationale ? `<b>Thesis:</b> ${params.rationale}` : ""
+    ].filter(Boolean).join("\n");
+    await this.sendMessage(msg);
+  }
+  async notifyBreakEven(symbol, newSl, currentPips) {
+    const msg = [
+      `<b>ATHEER PRO \u2014 BREAK-EVEN SECURED</b>`,
+      `<b>Symbol:</b> <code>${symbol}</code> \xB7 <b>Open Gain:</b> <b>+${currentPips.toFixed(1)} Pips</b>`,
+      `<b>Protected Stop:</b> <code>${newSl}</code> (Entry + Spread)`
+    ].join("\n");
+    await this.sendMessage(msg);
+  }
+  async notifyTradeClosed(symbol, pipsEarned, totalDailyPips, reason) {
+    const sign = pipsEarned >= 0 ? "+" : "";
+    const dailySign = totalDailyPips >= 0 ? "+" : "";
+    const outcome = pipsEarned >= 0 ? "PROFIT CLOSED" : "STOP CLOSED";
+    const msg = [
+      `<b>ATHEER PRO \u2014 ${outcome} (${symbol})</b>`,
+      `<b>Trade Result:</b> <b>${sign}${pipsEarned.toFixed(1)} Pips</b>`,
+      `<b>Daily Session Total:</b> <b>${dailySign}${totalDailyPips.toFixed(1)} Pips</b>`,
+      `<b>Trigger:</b> ${reason}`
+    ].join("\n");
+    await this.sendMessage(msg);
+  }
+  async notifyRiskBreaker(title, detail) {
+    const msg = [
+      `<b>CRITICAL RISKWARDEN ALERT \u2014 ${title}</b>`,
+      detail,
+      `<i>Commands: /status \xB7 /pause_all \xB7 /flatten</i>`
+    ].join("\n");
+    await this.sendMessage(msg);
+  }
+  async notifyCoPilotProposal(proposal) {
+    const msg = [
+      `<b>CO-PILOT PROPOSAL [${proposal.environment}]</b>`,
+      `<b>Symbol:</b> <code>${proposal.epic}</code> \xB7 <b>Skill:</b> <code>${proposal.skillId}</code>`,
+      `<b>Side:</b> <b>${proposal.direction}</b> \xB7 <b>Size:</b> <code>${proposal.recommendedSize}</code>`,
+      `<b>Entry:</b> <code>${proposal.entryPrice}</code> \xB7 <b>SL:</b> <code>${proposal.stopLoss}</code> \xB7 <b>TP:</b> <code>${proposal.takeProfit}</code>`,
+      `<b>Conviction:</b> ${proposal.confidenceScore}/100`,
+      `<b>Rationale:</b> ${proposal.rationale}`
+    ].join("\n");
+    const sent = await this.sendMessage(msg, {
+      inline_keyboard: [
+        [
+          { text: "Approve", callback_data: `copilot:APPROVE:${proposal.proposalId}` },
+          { text: "Half Size", callback_data: `copilot:HALF:${proposal.proposalId}` },
+          { text: "Dismiss", callback_data: `copilot:DISMISS:${proposal.proposalId}` }
+        ]
+      ]
+    });
+    return sent.messageId ?? null;
+  }
+  async handleIncomingCommand(rawCommand, actor = "TelegramOperator") {
+    const cmdText = rawCommand.trim();
+    this.lastCommandAt = (/* @__PURE__ */ new Date()).toISOString();
+    this.lastCommandText = cmdText;
+    if (!this.handlers) {
+      return { ok: false, reply: "Command handlers are not initialized on server." };
+    }
+    const parts = cmdText.split(/\s+/);
+    const cmd = parts[0].toLowerCase();
+    if (cmd.startsWith("copilot:")) {
+      const [, decisionRaw, proposalId] = cmdText.split(":");
+      const decision = decisionRaw === "APPROVE" || decisionRaw === "HALF" ? decisionRaw : "DISMISS";
+      const reply2 = await this.handlers.resolveCoPilotProposal(proposalId, decision, actor);
+      if (this.isEnabled()) await this.sendMessage(reply2);
+      return { ok: true, reply: reply2 };
+    }
+    let reply = "";
+    switch (cmd) {
+      case "/status":
+        reply = this.handlers.getStatusSummary();
+        break;
+      case "/pause_all":
+        reply = await this.handlers.pauseAllAutomation(actor);
+        break;
+      case "/flatten":
+        reply = await this.handlers.flattenAllPositions(actor);
+        break;
+      case "/topup_demo": {
+        const amount = Number(parts[1] ?? 1e4);
+        const safeAmount = Number.isFinite(amount) && amount > 0 ? Math.min(amount, 25e4) : 1e4;
+        reply = await this.handlers.topUpDemoAccount(safeAmount, actor);
+        break;
+      }
+      case "/help":
+      default:
+        reply = [
+          "<b>ATHEER Trading Pro \u2014 English Command Reference</b>",
+          "/status \u2014 Live equity, open positions, and RiskWarden status",
+          "/pause_all \u2014 Immediately disarm automated skill & ATIE loops",
+          "/flatten \u2014 Emergency flatten all open positions via P0 Risk Exit lane",
+          "/topup_demo [amount] \u2014 Credit Paper/Demo ledger via GL 3010->1010"
+        ].join("\n");
+        break;
+    }
+    if (this.isEnabled()) {
+      await this.sendMessage(reply);
+    }
+    return { ok: true, reply };
+  }
+};
+
 // server/validation.ts
-import { z as z2 } from "zod";
-var environmentSchema = z2.enum(["PAPER", "DEMO", "LIVE"]);
-var brokerCredentialsEnvSchema = z2.enum(["DEMO", "LIVE"]);
-var orderDirectionSchema = z2.enum(["BUY", "SELL"]);
-var orderTypeSchema = z2.enum(["MARKET", "LIMIT", "STOP"]);
-var executionOriginSchema = z2.enum(["MANUAL", "STRATEGY", "ATIE_AUTONOMOUS", "AI_AGENT"]);
-var resolutionSchema = z2.enum(["MINUTE", "MINUTE_5", "MINUTE_15", "HOUR", "HOUR_4", "DAY"]);
-var assetClassSchema = z2.enum([
+import { z as z3 } from "zod";
+var environmentSchema = z3.enum(["PAPER", "DEMO", "LIVE"]);
+var brokerCredentialsEnvSchema = z3.enum(["DEMO", "LIVE"]);
+var orderDirectionSchema = z3.enum(["BUY", "SELL"]);
+var orderTypeSchema = z3.enum(["MARKET", "LIMIT", "STOP"]);
+var executionOriginSchema = z3.enum(["MANUAL", "STRATEGY", "ATIE_AUTONOMOUS", "AI_AGENT"]);
+var resolutionSchema = z3.enum(["MINUTE", "MINUTE_5", "MINUTE_15", "HOUR", "HOUR_4", "DAY"]);
+var assetClassSchema = z3.enum([
   "CURRENCY",
   "COMMODITY",
   "INDEX",
@@ -9296,82 +14339,95 @@ var assetClassSchema = z2.enum([
   "BOND",
   "INTEREST_RATE"
 ]);
-var authPasscodeSchema = z2.object({
-  passcode: z2.string().min(6, "Passcode must be at least 6 characters").max(128)
+var authPasscodeSchema = z3.object({
+  passcode: z3.string().min(6, "Passcode must be at least 6 characters").max(128)
 });
-var vaultCredentialsSchema = z2.object({
+var vaultCredentialsSchema = z3.object({
   environment: brokerCredentialsEnvSchema,
-  label: z2.string().max(80).optional(),
-  apiKey: z2.string().trim().min(4, "API key is required").max(256),
-  identifier: z2.string().trim().min(2, "Identifier is required").max(128),
-  password: z2.string().min(4, "Password is required").max(256)
+  label: z3.string().max(80).optional(),
+  apiKey: z3.string().trim().min(4, "API key is required").max(256),
+  identifier: z3.string().trim().min(2, "Identifier is required").max(128),
+  password: z3.string().min(4, "Password is required").max(256)
 });
-var environmentSwitchSchema = z2.object({
+var environmentSwitchSchema = z3.object({
   environment: environmentSchema,
-  armLive: z2.boolean().optional(),
-  confirmPhrase: z2.string().max(64).optional()
+  armLive: z3.boolean().optional(),
+  confirmPhrase: z3.string().max(64).optional()
 });
-var riskPreflightSchema = z2.object({
+var riskPreflightSchema = z3.object({
   environment: environmentSchema,
-  accountId: z2.string().trim().min(1),
-  instrumentId: z2.string().trim().min(1),
+  accountId: z3.string().trim().min(1),
+  instrumentId: z3.string().trim().min(1),
   origin: executionOriginSchema.default("MANUAL"),
-  strategyId: z2.string().trim().optional(),
+  strategyId: z3.string().trim().optional(),
   direction: orderDirectionSchema,
   orderType: orderTypeSchema,
-  requestedSize: z2.number().finite().positive("requestedSize must be greater than 0"),
-  limitOrStopPrice: z2.number().finite().positive().optional(),
-  stopLoss: z2.number().finite().positive().optional(),
-  takeProfit: z2.number().finite().positive().optional(),
-  idempotencyKey: z2.string().trim().min(4).max(128).optional()
+  requestedSize: z3.number().finite().positive("requestedSize must be greater than 0"),
+  limitOrStopPrice: z3.number().finite().positive().optional(),
+  stopLoss: z3.number().finite().positive().optional(),
+  takeProfit: z3.number().finite().positive().optional(),
+  idempotencyKey: z3.string().trim().min(4).max(128).optional()
 });
 var submitOrderSchema = riskPreflightSchema;
-var amendPositionSchema = z2.object({
-  stopLoss: z2.number().finite().positive().nullable(),
-  takeProfit: z2.number().finite().positive().nullable()
+var amendPositionSchema = z3.object({
+  stopLoss: z3.number().finite().positive().nullable(),
+  takeProfit: z3.number().finite().positive().nullable(),
+  idempotencyKey: z3.string().trim().min(4).max(128).optional()
 });
-var partialCloseSchema = z2.object({
-  closeFraction: z2.number().finite().min(0.05).max(1).optional(),
-  closeSize: z2.number().finite().positive().optional(),
-  allowFullFallback: z2.boolean().optional()
+var closePositionSchema = z3.object({
+  idempotencyKey: z3.string().trim().min(4).max(128).optional()
 });
-var activePositionActionSchema = z2.object({
-  action: z2.enum(["TRAIL_STOP", "PARTIAL_CLOSE", "TAKE_PROFIT_NOW", "EXIT_FLAT"])
+var partialCloseSchema = z3.object({
+  closeFraction: z3.number().finite().min(0.05).max(1).optional(),
+  closeSize: z3.number().finite().positive().optional(),
+  allowFullFallback: z3.boolean().optional(),
+  idempotencyKey: z3.string().trim().min(4).max(128).optional()
 });
-var authorizationScopeSchema = z2.object({
-  enabledEnvironments: z2.array(environmentSchema).min(1),
-  authorizedAccountIds: z2.array(z2.string().trim().min(1)).default([]),
-  allowedAssetClasses: z2.array(assetClassSchema).min(1),
-  allowedEpics: z2.array(z2.string().trim().min(1)).default([]),
-  allowManualTrading: z2.boolean(),
-  allowAutomatedTrading: z2.boolean(),
-  allowAiAutonomousExecution: z2.boolean(),
-  allowedOrderTypes: z2.array(orderTypeSchema).min(1),
-  allowPositionManagement: z2.boolean(),
-  allowStopLossTakeProfitAdjustments: z2.boolean(),
-  allowOrderModificationCancellation: z2.boolean(),
-  maxOrderQuantity: z2.number().finite().positive().max(1e5),
-  maxDailyTrades: z2.number().int().positive().max(5e3),
-  revocationPolicy: z2.enum([
+var activePositionActionSchema = z3.object({
+  action: z3.enum([
+    "PROTECT_PROFIT",
+    "TRAIL_STOP",
+    "PARTIAL_CLOSE",
+    "EARLY_EXIT",
+    "STRUCTURAL_EXIT",
+    "OPPORTUNITY_ROTATION",
+    "EMERGENCY_EXIT"
+  ])
+});
+var authorizationScopeSchema = z3.object({
+  enabledEnvironments: z3.array(environmentSchema).min(1),
+  authorizedAccountIds: z3.array(z3.string().trim().min(1)).default([]),
+  allowedAssetClasses: z3.array(assetClassSchema).min(1),
+  allowedEpics: z3.array(z3.string().trim().min(1)).default([]),
+  allowManualTrading: z3.boolean(),
+  allowAutomatedTrading: z3.boolean(),
+  allowAiAutonomousExecution: z3.boolean(),
+  allowedOrderTypes: z3.array(orderTypeSchema).min(1),
+  allowPositionManagement: z3.boolean(),
+  allowStopLossTakeProfitAdjustments: z3.boolean(),
+  allowOrderModificationCancellation: z3.boolean(),
+  maxOrderQuantity: z3.number().finite().positive().max(1e5),
+  maxDailyTrades: z3.number().int().positive().max(5e3),
+  revocationPolicy: z3.enum([
     "BLOCK_NEW_AND_KEEP_EXISTING",
     "BLOCK_NEW_AND_CANCEL_PENDING",
     "HALT_ALL"
   ])
 });
-var authorizationAcceptSchema = z2.object({
-  ownerIdentity: z2.string().trim().min(2).max(120),
-  legalDisclosuresAcknowledged: z2.literal(true),
+var authorizationAcceptSchema = z3.object({
+  ownerIdentity: z3.string().trim().min(2).max(120),
+  legalDisclosuresAcknowledged: z3.literal(true),
   scope: authorizationScopeSchema.optional()
 });
-var authorizationSuspendRevokeSchema = z2.object({
-  reason: z2.string().trim().min(3).max(240).optional(),
-  revocationPolicy: z2.enum(["BLOCK_NEW_AND_KEEP_EXISTING", "BLOCK_NEW_AND_CANCEL_PENDING", "HALT_ALL"]).optional()
+var authorizationSuspendRevokeSchema = z3.object({
+  reason: z3.string().trim().min(3).max(240).optional(),
+  revocationPolicy: z3.enum(["BLOCK_NEW_AND_KEEP_EXISTING", "BLOCK_NEW_AND_CANCEL_PENDING", "HALT_ALL"]).optional()
 });
-var strategyToggleSchema = z2.object({
+var strategyToggleSchema = z3.object({
   environment: environmentSchema
 });
-var strategyLifecycleTransitionSchema = z2.object({
-  targetStage: z2.enum([
+var strategyLifecycleTransitionSchema = z3.object({
+  targetStage: z3.enum([
     "RESEARCH",
     "BACKTESTED",
     "DEMO_QUALIFIED",
@@ -9381,40 +14437,59 @@ var strategyLifecycleTransitionSchema = z2.object({
     "REJECTED",
     "RETIRED"
   ]),
-  reason: z2.string().trim().min(3).max(240),
-  approveLiveByOwner: z2.boolean().optional()
+  reason: z3.string().trim().min(3).max(240),
+  approveLiveByOwner: z3.boolean().optional()
 });
-var backtestRunSchema = z2.object({
-  strategyId: z2.string().trim().min(1),
-  epic: z2.string().trim().min(1),
+var backtestRunSchema = z3.object({
+  strategyId: z3.string().trim().min(1),
+  epic: z3.string().trim().min(1),
   resolution: resolutionSchema.default("MINUTE_15"),
-  initialCapital: z2.number().finite().positive().max(1e8).optional(),
-  riskPerTradePct: z2.number().finite().min(0.05).max(25).optional()
+  initialCapital: z3.number().finite().positive().max(1e8).optional(),
+  riskPerTradePct: z3.number().finite().min(0.05).max(25).optional()
 });
-var atieAnalyzeSchema = z2.object({
-  epic: z2.string().trim().min(1).optional(),
+var atieAnalyzeSchema = z3.object({
+  epic: z3.string().trim().min(1).optional(),
   resolution: resolutionSchema.optional()
 });
-var aiProposeOrderSchema = z2.object({
-  epic: z2.string().trim().min(1),
+var automatedUniverseSchema = z3.object({
+  environment: environmentSchema.optional(),
+  epics: z3.array(z3.string().trim().min(1).max(64)).max(200).transform((arr) => Array.from(new Set(arr.map((e) => e.toUpperCase()))))
+});
+var atieConfigUpdateSchema = z3.object({
+  enabled: z3.boolean().optional(),
+  autoExecute: z3.boolean().optional(),
+  activeTradeManagementEnabled: z3.boolean().optional(),
+  resolution: resolutionSchema.optional(),
+  maxConcurrentPositions: z3.number().int().min(1).max(10).optional(),
+  cooldownMinutes: z3.number().finite().min(1).max(240).optional(),
+  environment: environmentSchema.optional(),
+  monitoredEpics: z3.array(z3.string().trim().min(1).max(64)).max(200).optional(),
+  automatedEpicsByEnv: z3.object({
+    PAPER: z3.array(z3.string().trim().min(1).max(64)).max(200).optional(),
+    DEMO: z3.array(z3.string().trim().min(1).max(64)).max(200).optional(),
+    LIVE: z3.array(z3.string().trim().min(1).max(64)).max(200).optional()
+  }).optional()
+});
+var aiProposeOrderSchema = z3.object({
+  epic: z3.string().trim().min(1),
   direction: orderDirectionSchema,
-  size: z2.number().finite().positive().optional(),
-  stopLoss: z2.number().finite().positive().optional(),
-  takeProfit: z2.number().finite().positive().optional(),
-  executeImmediately: z2.boolean().optional(),
-  idempotencyKey: z2.string().trim().min(4).max(128).optional()
+  size: z3.number().finite().positive().optional(),
+  stopLoss: z3.number().finite().positive().optional(),
+  takeProfit: z3.number().finite().positive().optional(),
+  executeImmediately: z3.boolean().optional(),
+  idempotencyKey: z3.string().trim().min(4).max(128).optional()
 });
-var positionSupervisionConfigSchema = z2.object({
-  enabled: z2.boolean().optional(),
-  autoAdjustProtection: z2.boolean().optional(),
-  breakevenTriggerR: z2.number().finite().min(0.3).max(5).optional(),
-  trailingTriggerR: z2.number().finite().min(0.5).max(10).optional(),
-  trailingDistanceR: z2.number().finite().min(0.2).max(5).optional(),
-  maxSpreadToAtrWarningPct: z2.number().finite().min(5).max(80).optional(),
-  volatilitySpikeMultiplier: z2.number().finite().min(1.1).max(6).optional()
+var positionSupervisionConfigSchema = z3.object({
+  enabled: z3.boolean().optional(),
+  autoAdjustProtection: z3.boolean().optional(),
+  breakevenTriggerR: z3.number().finite().min(0.3).max(5).optional(),
+  trailingTriggerR: z3.number().finite().min(0.5).max(10).optional(),
+  trailingDistanceR: z3.number().finite().min(0.2).max(5).optional(),
+  maxSpreadToAtrWarningPct: z3.number().finite().min(5).max(80).optional(),
+  volatilitySpikeMultiplier: z3.number().finite().min(1.1).max(6).optional()
 });
-var emergencyActionSchema = z2.object({
-  action: z2.enum([
+var emergencyActionSchema = z3.object({
+  action: z3.enum([
     "SUSPEND_ALL",
     "RESUME_ALL",
     "CANCEL_WORKING_ORDERS",
@@ -9422,9 +14497,80 @@ var emergencyActionSchema = z2.object({
     "TOGGLE_EPIC_BLOCK",
     "TOGGLE_STRATEGY_BLOCK"
   ]),
-  epic: z2.string().trim().optional(),
-  strategyId: z2.string().trim().optional(),
-  reason: z2.string().trim().max(240).optional()
+  epic: z3.string().trim().optional(),
+  strategyId: z3.string().trim().optional(),
+  reason: z3.string().trim().max(240).optional()
+});
+var paperCashflowSchema = z3.object({
+  type: z3.enum(["DEPOSIT", "WITHDRAWAL"]),
+  amount: z3.number().finite().positive("amount must be greater than 0").max(1e8),
+  note: z3.string().trim().max(160).optional()
+});
+var skillSelectSchema = z3.object({
+  skillId: z3.string().trim().regex(/^[a-z0-9_-]{1,64}$/i, "Invalid skillId format"),
+  targetEpic: z3.string().trim().min(1).max(64).optional(),
+  lotMode: z3.enum(["FIXED_MIN_LOT", "COMPOUNDING"]).optional(),
+  maxDailyTrades: z3.number().int().min(1).max(200).optional(),
+  maxSpreadPips: z3.number().finite().min(0.2).max(100).optional()
+});
+var skillSaveSchema = z3.object({
+  content: z3.string().min(20, "Skill instructions cannot be empty").max(64e3)
+});
+var skillEvaluateSchema = z3.object({
+  epic: z3.string().trim().min(1).max(64).optional(),
+  resolution: resolutionSchema.optional(),
+  executeSignal: z3.boolean().optional(),
+  preferGemini: z3.boolean().optional()
+});
+var skillToggleSchema = z3.object({
+  isBotActive: z3.boolean()
+});
+var demoTopUpSchema = z3.object({
+  environment: z3.enum(["PAPER", "DEMO"]).default("DEMO"),
+  amountUsd: z3.number().finite().positive().max(1e7),
+  accountId: z3.string().trim().min(1).max(64).optional(),
+  note: z3.string().trim().max(180).optional()
+});
+var quickCalcSchema = z3.object({
+  environment: environmentSchema.optional(),
+  accountId: z3.string().trim().min(1).max(64).optional(),
+  epic: z3.string().trim().min(1).max(64),
+  direction: orderDirectionSchema,
+  riskMode: z3.enum(["PCT", "CASH"]),
+  riskValue: z3.number().finite().positive().max(1e7),
+  entryPrice: z3.number().finite().positive().optional(),
+  stopLoss: z3.number().finite().positive(),
+  takeProfit: z3.number().finite().positive()
+});
+var skillArchitectSchema = z3.object({
+  prompt: z3.string().trim().min(10, "Describe strategy logic in at least 10 characters").max(2e3),
+  skillId: z3.string().trim().regex(/^[a-z0-9_-]{1,64}$/i).optional(),
+  targetAsset: z3.string().trim().min(1).max(32).optional(),
+  horizon: z3.enum(["SCALP", "INTRADAY", "SWING"]).optional()
+});
+var skillAutonomySchema = z3.object({
+  skillId: z3.string().trim().regex(/^[a-z0-9_-]{1,64}$/i),
+  autonomyMode: z3.enum(["OFF", "SHADOW", "CO_PILOT", "AUTO"])
+});
+var conflictPolicySchema = z3.object({
+  conflictPolicy: z3.enum([
+    "DOMINANT_CONVICTION_SIZE_HAIRCUT",
+    "STRICT_CONSENSUS_FLAT",
+    "HEDGED_SUBACCOUNT_ISOLATION"
+  ])
+});
+var laserFocusSchema = z3.object({
+  enabled: z3.boolean(),
+  epic: z3.string().trim().min(1).max(64).optional()
+});
+var coPilotResolveSchema = z3.object({
+  decision: z3.enum(["APPROVE", "APPROVE_HALF", "DISMISS"])
+});
+var telegramCommandSchema = z3.object({
+  command: z3.string().trim().min(1).max(256)
+});
+var referenceFeedToggleSchema = z3.object({
+  enabled: z3.boolean()
 });
 function parseRequestBody(schema, req, res) {
   const parsed = schema.safeParse(req.body ?? {});
@@ -9456,7 +14602,18 @@ var paperAdapter = new PaperExecutionAdapter(store, marketFeed);
 var riskOms = new RiskAndOmsEngine(store, marketFeed, capitalAdapter, paperAdapter);
 var executionOrchestrator = new ExecutionOrchestrator(store, riskOms);
 var positionSupervision = new PositionSupervisionEngine(store, marketFeed, riskOms);
+var telegramNotifier = new TelegramNotifier();
+var skillRuntime = new SkillRuntimeEngine(
+  store,
+  marketFeed,
+  riskOms,
+  executionOrchestrator,
+  void 0,
+  telegramNotifier
+);
 var aiRegistry = defaultAiRegistry;
+var referenceFeeds = new ReferenceFeedService(marketFeed);
+skillRuntime.setReferenceFeedProvider(() => referenceFeeds.getQuotes());
 function mergeBrokerInstruments(incoming) {
   const cfdIncoming = incoming.filter(
     (i) => i.contractType === "CFD" || i.contractType === "ROLLING_CASH" || i.contractType === "DATED_CFD"
@@ -9545,9 +14702,17 @@ function buildSnapshot() {
     signals: state.signals,
     orders: state.orders,
     positions: state.positions,
+    ledgerTransactions: state.ledgerTransactions ?? [],
+    performanceSummaries: {
+      PAPER: computePortfolioPerformanceSummary(state, "PAPER", nowIso),
+      DEMO: computePortfolioPerformanceSummary(state, "DEMO", nowIso),
+      LIVE: computePortfolioPerformanceSummary(state, "LIVE", nowIso)
+    },
     outboxCommands: state.outboxCommands ?? [],
     portfolioRisk: riskOms.computePortfolioRiskMetrics(activeEnv),
     intelligenceCycle: state.lastIntelligenceCycle ?? null,
+    skills: skillRuntime.listSkills(),
+    skillRuntime: skillRuntime.getRuntimeState(),
     riskPolicy: state.riskPolicy,
     tradingDefaults: state.tradingDefaults,
     capitalAllocation: state.capitalAllocation,
@@ -9571,6 +14736,14 @@ function buildSnapshot() {
     positionSupervisionConfig: positionSupervision.getConfig(),
     positionSupervisionEvents: state.positionSupervisionEvents ?? [],
     activeTradeDecisions: state.activeTradeDecisions ?? [],
+    syntheticFlow: marketFeed.getAllSyntheticFlow(activeEnv),
+    referenceFeeds: referenceFeeds.getQuotes(),
+    glBatches: state.glBatches ?? [],
+    trialBalance: computeTrialBalance(state.glBatches ?? []),
+    ledgerIntegral: verifyLedgerIntegrity(state.glBatches ?? []).balanced,
+    tradeDossiers: state.tradeDossiers ?? [],
+    coPilotProposals: state.coPilotProposals ?? [],
+    telegramStatus: telegramNotifier.getStatus(),
     aiProviderStatus: aiRegistry.getStatus(),
     serviceHealth: [
       {
@@ -9656,6 +14829,67 @@ async function startServer() {
       }
     }
   }
+  referenceFeeds.start(3e4);
+  telegramNotifier.registerCommandHandlers({
+    getStatusSummary: () => {
+      const env = store.state.activeEnvironment;
+      const acc = store.state.accounts.find((a) => a.environment === env);
+      const openPos = store.state.positions.filter(
+        (p) => p.environment === env && p.status === "OPEN"
+      );
+      const rt = skillRuntime.getRuntimeState();
+      const integrity = verifyLedgerIntegrity(store.state.glBatches ?? []).balanced;
+      return [
+        `<b>ATHEER PRO [${env}] \u2014 LIVE STATUS</b>`,
+        `Equity: <b>$${(acc?.equity ?? 0).toFixed(2)}</b> \xB7 Cash: $${(acc?.balance ?? 0).toFixed(2)}`,
+        `Open Positions: <b>${openPos.length}</b> \xB7 Daily Pips: <b>${rt.dailyPipsCollected >= 0 ? "+" : ""}${rt.dailyPipsCollected.toFixed(1)}</b>`,
+        `Active Skill: <code>${rt.activeSkillId}</code> (${rt.targetEpic}) \xB7 Bot: <b>${rt.isBotActive ? "RUNNING" : "PAUSED"}</b>`,
+        `GL Double-Entry Integrity: <b>${integrity ? "BALANCED (10^8)" : "REVIEW"}</b>`
+      ].join("\n");
+    },
+    pauseAllAutomation: async (actor) => {
+      skillRuntime.setBotActive(false, actor);
+      store.state.atieConfig.enabled = false;
+      store.state.atieConfig.autoExecute = false;
+      store.save();
+      broadcast({ type: "SNAPSHOT_UPDATED" });
+      return `Automation PAUSED by ${actor}. All skill & ATIE loops disarmed.`;
+    },
+    flattenAllPositions: async (actor) => {
+      const env = store.state.activeEnvironment;
+      const open = store.state.positions.filter((p) => p.environment === env && p.status === "OPEN");
+      let closedCount = 0;
+      for (const p of open) {
+        try {
+          await riskOms.closePosition(p.positionId, actor);
+          closedCount += 1;
+        } catch {
+        }
+      }
+      store.save();
+      broadcast({ type: "SNAPSHOT_UPDATED" });
+      return `Emergency flatten executed by ${actor}: closed ${closedCount}/${open.length} open position(s) in ${env}.`;
+    },
+    topUpDemoAccount: async (amount, actor) => {
+      const env = store.state.activeEnvironment === "PAPER" ? "PAPER" : "DEMO";
+      const { account, batch } = riskOms.postDemoTopUp({
+        environment: env,
+        amountUsd: amount,
+        actor
+      });
+      broadcast({ type: "SNAPSHOT_UPDATED" });
+      return `Credited +$${amount.toFixed(2)} to ${account.accountName} (GL Batch ${batch.batchId}, Equity $${account.equity.toFixed(2)}).`;
+    },
+    resolveCoPilotProposal: async (proposalId, decision, actor) => {
+      const mapped = decision === "HALF" ? "APPROVE_HALF" : decision;
+      const res = await skillRuntime.resolveCoPilotProposal(proposalId, mapped, actor);
+      broadcast({ type: "SNAPSHOT_UPDATED" });
+      if (res.executed) {
+        return `Co-Pilot proposal ${proposalId} (${mapped}) executed successfully.`;
+      }
+      return res.error ? `Co-Pilot proposal ${proposalId}: ${res.error}` : `Co-Pilot proposal ${proposalId} updated to ${res.proposal.status}.`;
+    }
+  });
   wss.on("connection", (ws, req) => {
     const protocolHeader = req.headers["sec-websocket-protocol"];
     let protoToken;
@@ -9757,7 +14991,7 @@ async function startServer() {
         ...balancedEpics,
         ...store.state.instruments.map((i) => i.brokerEpic)
       ])
-    ).slice(0, 40);
+    ).slice(0, 120);
     if (epics.length === 0) return [];
     capitalAdapter.connectStreaming(environment, epics, (tick) => {
       const inst = store.state.instruments.find((i) => i.brokerEpic === tick.brokerEpic);
@@ -9775,6 +15009,8 @@ async function startServer() {
       if (store.state.activeEnvironment === environment || environment === "DEMO" && store.state.activeEnvironment === "PAPER") {
         riskOms.refreshAccountMarkToMarket();
         positionSupervision.evaluatePositionTick(store.state.activeEnvironment, tick.brokerEpic).catch(() => {
+        });
+        skillRuntime.monitorPingPongTick(store.state.activeEnvironment, tick.brokerEpic).catch(() => {
         });
         broadcast({
           type: "TICK",
@@ -9962,7 +15198,7 @@ async function startServer() {
     if (envPasscode) {
       const a = Buffer.from(parsed.passcode);
       const b = Buffer.from(envPasscode);
-      valid = a.length === b.length && crypto11.timingSafeEqual(a, b);
+      valid = a.length === b.length && crypto15.timingSafeEqual(a, b);
     } else if (store.state.operatorPasscodeHash) {
       valid = verifyPasscode(parsed.passcode, store.state.operatorPasscodeHash);
     }
@@ -10579,6 +15815,12 @@ async function startServer() {
     }
     store.state.activeEnvironment = environment;
     store.state.activeMode = environment === "LIVE" ? "CAPITAL_LIVE" : environment === "PAPER" ? "PAPER_SIM" : "CAPITAL_DEMO";
+    if (!store.state.atieConfig.automatedEpicsByEnv) {
+      store.state.atieConfig.automatedEpicsByEnv = { PAPER: [], DEMO: [], LIVE: [] };
+    }
+    store.state.atieConfig.monitoredEpics = [
+      ...store.state.atieConfig.automatedEpicsByEnv[environment] ?? []
+    ];
     const feedEnv = environment === "LIVE" ? "LIVE" : "DEMO";
     if (capitalAdapter.hasActiveSession(feedEnv)) {
       try {
@@ -10631,6 +15873,49 @@ async function startServer() {
     store.save();
     broadcast({ type: "SNAPSHOT_UPDATED" });
     res.json({ account });
+  });
+  app.post("/api/v1/paper/cashflow", requireOperatorAuth, (req, res) => {
+    const parsed = parseRequestBody(paperCashflowSchema, req, res);
+    if (!parsed) return;
+    try {
+      const { account, record } = paperAdapter.applyCashflow(parsed.type, parsed.amount, parsed.note);
+      const sess = req.operatorSession;
+      store.appendAudit({
+        actor: sess?.actor || "Owner",
+        domain: "OMS",
+        environment: "PAPER",
+        action: parsed.type === "DEPOSIT" ? "PAPER_DEPOSIT" : "PAPER_WITHDRAWAL",
+        correlationId: record.txId,
+        summary: `${parsed.type} $${parsed.amount.toFixed(2)} on PAPER (${record.note})`
+      });
+      store.save();
+      broadcast({ type: "SNAPSHOT_UPDATED" });
+      res.json({ account, record });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : "Paper cashflow failed" });
+    }
+  });
+  app.post("/api/v1/ledger/sync", requireOperatorAuth, async (_req, res) => {
+    const env = store.state.activeEnvironment;
+    if (env === "PAPER") {
+      await riskOms.reconcileBrokerState("PAPER");
+      broadcast({ type: "SNAPSHOT_UPDATED" });
+      res.json({ ok: true, environment: env, inserted: 0 });
+      return;
+    }
+    if (!capitalAdapter.hasActiveSession(env)) {
+      res.status(400).json({ error: `Capital.com ${env} session inactive` });
+      return;
+    }
+    try {
+      const result = await riskOms.syncBrokerLedgerTransactions(env);
+      await riskOms.reconcileBrokerState(env);
+      store.save();
+      broadcast({ type: "SNAPSHOT_UPDATED" });
+      res.json({ ok: true, environment: env, inserted: result.inserted });
+    } catch (err) {
+      res.status(502).json({ error: err instanceof Error ? err.message : "Ledger sync failed" });
+    }
   });
   app.get("/api/v1/authorization", requireOperatorAuth, (_req, res) => {
     res.json({ agreement: store.state.authorizationAgreement ?? null, retired: true });
@@ -10768,11 +16053,18 @@ async function startServer() {
     }
   });
   app.post("/api/v1/positions/:positionId/close", requireOperatorAuth, async (req, res) => {
+    const bodyObj = req.body && typeof req.body === "object" ? req.body : {};
+    const parsed = closePositionSchema.safeParse(bodyObj);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message ?? "Invalid close request" });
+      return;
+    }
     try {
       const sess = req.operatorSession;
       const pos = await riskOms.closePosition(
         String(req.params.positionId),
-        sess?.actor || "Owner"
+        sess?.actor || "Owner",
+        { idempotencyKey: parsed.data.idempotencyKey }
       );
       broadcast({ type: "SNAPSHOT_UPDATED" });
       res.json({ position: pos });
@@ -10789,7 +16081,8 @@ async function startServer() {
         String(req.params.positionId),
         parsed.stopLoss,
         parsed.takeProfit,
-        sess?.actor || "Owner"
+        sess?.actor || "Owner",
+        { idempotencyKey: parsed.idempotencyKey }
       );
       broadcast({ type: "SNAPSHOT_UPDATED" });
       res.json({ position: pos });
@@ -10968,7 +16261,7 @@ async function startServer() {
     }
     if (!strat.parameterAuditHistory) strat.parameterAuditHistory = [];
     strat.parameterAuditHistory.unshift({
-      auditId: `sp-aud-${crypto11.randomBytes(4).toString("hex")}`,
+      auditId: `sp-aud-${crypto15.randomBytes(4).toString("hex")}`,
       timestamp: (/* @__PURE__ */ new Date()).toISOString(),
       actor: "Owner",
       strategyVersion: strat.version,
@@ -10980,7 +16273,7 @@ async function startServer() {
       resultingExpectancyR: null
     });
     store.state.configRevisions.unshift({
-      revisionId: `cfg-${crypto11.randomBytes(4).toString("hex")}`,
+      revisionId: `cfg-${crypto15.randomBytes(4).toString("hex")}`,
       scope: "STRATEGY_PARAMS",
       environment: "GLOBAL",
       version: store.state.configRevisions.length + 1,
@@ -11017,7 +16310,7 @@ async function startServer() {
     strat.parameters = { ...strat.defaultParameters };
     if (!strat.parameterAuditHistory) strat.parameterAuditHistory = [];
     strat.parameterAuditHistory.unshift({
-      auditId: `sp-aud-${crypto11.randomBytes(4).toString("hex")}`,
+      auditId: `sp-aud-${crypto15.randomBytes(4).toString("hex")}`,
       timestamp: (/* @__PURE__ */ new Date()).toISOString(),
       actor: "Owner",
       strategyVersion: strat.version,
@@ -11029,7 +16322,7 @@ async function startServer() {
       resultingExpectancyR: null
     });
     store.state.configRevisions.unshift({
-      revisionId: `cfg-${crypto11.randomBytes(4).toString("hex")}`,
+      revisionId: `cfg-${crypto15.randomBytes(4).toString("hex")}`,
       scope: "STRATEGY_PARAMS",
       environment: "GLOBAL",
       version: store.state.configRevisions.length + 1,
@@ -11256,6 +16549,14 @@ async function startServer() {
       const brief = await aiRegistry.generateBrief(analysis);
       res.json({ brief, analysisId: analysis.analysisId });
     } catch (err) {
+      if (err instanceof GeminiApiError) {
+        res.status(err.httpStatus).json({
+          error: err.message,
+          code: err.geminiStatus,
+          retryDelay: err.retryDelay
+        });
+        return;
+      }
       const message = err instanceof Error ? err.message : "AI brief generation failed";
       res.status(message.includes("GEMINI_API_KEY") ? 400 : 502).json({ error: message });
     }
@@ -11299,51 +16600,92 @@ async function startServer() {
       });
     }
   });
-  app.put("/api/v1/ai/config", requireOperatorAuth, (req, res) => {
-    const body = req.body ?? {};
+  app.put("/api/v1/ai/universe", requireOperatorAuth, (req, res) => {
+    const parsed = parseRequestBody(automatedUniverseSchema, req, res);
+    if (!parsed) return;
     const cfg = store.state.atieConfig;
-    const allowedResolutions = [
-      "MINUTE",
-      "MINUTE_5",
-      "MINUTE_15",
-      "HOUR",
-      "HOUR_4",
-      "DAY"
-    ];
-    if (typeof body.enabled === "boolean") cfg.enabled = body.enabled;
-    if (typeof body.autoExecute === "boolean") cfg.autoExecute = body.autoExecute;
-    if (typeof body.activeTradeManagementEnabled === "boolean") {
-      cfg.activeTradeManagementEnabled = body.activeTradeManagementEnabled;
+    if (!cfg.automatedEpicsByEnv) {
+      cfg.automatedEpicsByEnv = { PAPER: [], DEMO: [], LIVE: [] };
     }
-    if (body.resolution && allowedResolutions.includes(body.resolution)) {
-      cfg.resolution = body.resolution;
+    const targetEnv = parsed.environment ?? store.state.activeEnvironment;
+    const prevEpics = [...cfg.automatedEpicsByEnv[targetEnv] ?? []];
+    const nextEpics = [...parsed.epics];
+    cfg.automatedEpicsByEnv[targetEnv] = nextEpics;
+    if (targetEnv === store.state.activeEnvironment) {
+      cfg.monitoredEpics = [...nextEpics];
     }
-    if (typeof body.maxConcurrentPositions === "number") {
-      if (!Number.isInteger(body.maxConcurrentPositions) || body.maxConcurrentPositions < 1 || body.maxConcurrentPositions > 10) {
-        res.status(400).json({ error: "maxConcurrentPositions must be an integer between 1 and 10" });
-        return;
+    if (targetEnv !== "PAPER" && targetEnv === store.state.activeEnvironment && capitalAdapter.hasActiveSession(targetEnv)) {
+      startCapitalStream(targetEnv);
+    }
+    const sess = req.operatorSession;
+    const actor = sess?.actor || "Owner";
+    store.appendAudit({
+      actor,
+      domain: "CONFIG",
+      environment: targetEnv,
+      action: "AUTOMATED_UNIVERSE_UPDATED",
+      correlationId: `univ-${Date.now()}`,
+      summary: `${targetEnv} Automated Trading Universe updated (${nextEpics.length} epics: ${nextEpics.length > 0 ? nextEpics.join(", ") : "EMPTY \u2014 automated new entries paused"})`
+    });
+    store.state.configRevisions.unshift({
+      revisionId: `cfg-${crypto15.randomBytes(4).toString("hex")}`,
+      scope: "AUTOMATED_UNIVERSE",
+      environment: targetEnv,
+      version: store.state.configRevisions.length + 1,
+      summary: `${targetEnv} Automated Universe set to ${nextEpics.length > 0 ? `${nextEpics.length} instruments (${nextEpics.join(", ")})` : "0 instruments (paused)"}`,
+      changedKeys: [`automatedEpicsByEnv.${targetEnv}`],
+      previousSnapshot: { epics: prevEpics },
+      nextSnapshot: { epics: nextEpics },
+      appliedBy: actor,
+      appliedAt: (/* @__PURE__ */ new Date()).toISOString()
+    });
+    store.save();
+    broadcast({ type: "SNAPSHOT_UPDATED" });
+    res.json({ environment: targetEnv, epics: nextEpics, atieConfig: cfg });
+  });
+  app.put("/api/v1/ai/config", requireOperatorAuth, (req, res) => {
+    const parsed = parseRequestBody(atieConfigUpdateSchema, req, res);
+    if (!parsed) return;
+    const cfg = store.state.atieConfig;
+    if (!cfg.automatedEpicsByEnv) {
+      cfg.automatedEpicsByEnv = { PAPER: [], DEMO: [], LIVE: [] };
+    }
+    if (typeof parsed.enabled === "boolean") cfg.enabled = parsed.enabled;
+    if (typeof parsed.autoExecute === "boolean") cfg.autoExecute = parsed.autoExecute;
+    if (typeof parsed.activeTradeManagementEnabled === "boolean") {
+      cfg.activeTradeManagementEnabled = parsed.activeTradeManagementEnabled;
+    }
+    if (parsed.resolution) cfg.resolution = parsed.resolution;
+    if (typeof parsed.maxConcurrentPositions === "number") {
+      cfg.maxConcurrentPositions = parsed.maxConcurrentPositions;
+    }
+    if (typeof parsed.cooldownMinutes === "number") {
+      cfg.cooldownMinutes = Math.round(parsed.cooldownMinutes);
+    }
+    if (parsed.automatedEpicsByEnv) {
+      for (const envKey of ["PAPER", "DEMO", "LIVE"]) {
+        const list = parsed.automatedEpicsByEnv[envKey];
+        if (Array.isArray(list)) {
+          cfg.automatedEpicsByEnv[envKey] = Array.from(
+            new Set(list.map((e) => String(e).trim().toUpperCase()).filter(Boolean))
+          );
+        }
       }
-      cfg.maxConcurrentPositions = body.maxConcurrentPositions;
     }
-    if (typeof body.cooldownMinutes === "number") {
-      if (!Number.isFinite(body.cooldownMinutes) || body.cooldownMinutes < 1 || body.cooldownMinutes > 240) {
-        res.status(400).json({ error: "cooldownMinutes must be between 1 and 240" });
-        return;
-      }
-      cfg.cooldownMinutes = Math.round(body.cooldownMinutes);
+    if (Array.isArray(parsed.monitoredEpics)) {
+      const targetEnv = parsed.environment ?? store.state.activeEnvironment;
+      cfg.automatedEpicsByEnv[targetEnv] = Array.from(
+        new Set(parsed.monitoredEpics.map((e) => String(e).trim().toUpperCase()).filter(Boolean))
+      );
     }
-    if (Array.isArray(body.monitoredEpics)) {
-      cfg.monitoredEpics = Array.from(
-        new Set(body.monitoredEpics.map((e) => String(e).trim().toUpperCase()).filter(Boolean))
-      ).slice(0, 12);
-    }
+    cfg.monitoredEpics = [...cfg.automatedEpicsByEnv[store.state.activeEnvironment] ?? []];
     store.appendAudit({
       actor: "Owner",
       domain: "CONFIG",
       environment: store.state.activeEnvironment,
       action: "ATIE_AUTONOMOUS_CONFIG_UPDATED",
       correlationId: `atie-cfg-${Date.now()}`,
-      summary: `ATIE autonomous engine ${cfg.enabled ? "ENABLED" : "PAUSED"} \xB7 Auto-Trade ${cfg.autoExecute ? "ON" : "OFF"} \xB7 ActiveMgmt ${cfg.activeTradeManagementEnabled !== false ? "ON" : "OFF"} \xB7 ${cfg.resolution} \xB7 Max concurrent ${cfg.maxConcurrentPositions}`
+      summary: `ATIE autonomous engine ${cfg.enabled ? "ENABLED" : "PAUSED"} \xB7 Auto-Trade ${cfg.autoExecute ? "ON" : "OFF"} \xB7 ActiveMgmt ${cfg.activeTradeManagementEnabled !== false ? "ON" : "OFF"} \xB7 ${cfg.resolution} \xB7 Max concurrent ${cfg.maxConcurrentPositions} \xB7 ${store.state.activeEnvironment} Universe (${cfg.monitoredEpics.length})`
     });
     store.save();
     broadcast({ type: "SNAPSHOT_UPDATED" });
@@ -11369,6 +16711,270 @@ async function startServer() {
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : "ATIE autonomous cycle failed" });
     }
+  });
+  app.get("/api/v1/skills", requireOperatorAuth, (_req, res) => {
+    res.json({
+      skills: skillRuntime.listSkills(),
+      runtime: skillRuntime.getRuntimeState()
+    });
+  });
+  app.get("/api/v1/skills/:skillId", requireOperatorAuth, (req, res) => {
+    try {
+      const skill = skillRuntime.getSkill(req.params.skillId);
+      res.json({ skill });
+    } catch (err) {
+      res.status(404).json({ error: err instanceof Error ? err.message : "Skill not found" });
+    }
+  });
+  app.put("/api/v1/skills/:skillId", requireOperatorAuth, (req, res) => {
+    const parsed = parseRequestBody(skillSaveSchema, req, res);
+    if (!parsed) return;
+    try {
+      const skill = skillRuntime.saveSkill(req.params.skillId, parsed.content, "Owner");
+      broadcast({ type: "SNAPSHOT_UPDATED" });
+      res.json({ skill, skills: skillRuntime.listSkills() });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : "Failed to save skill" });
+    }
+  });
+  app.post("/api/v1/skills/select", requireOperatorAuth, (req, res) => {
+    const parsed = parseRequestBody(skillSelectSchema, req, res);
+    if (!parsed) return;
+    try {
+      const runtime = skillRuntime.selectSkill(parsed, "Owner");
+      broadcast({ type: "SNAPSHOT_UPDATED" });
+      res.json({ runtime });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : "Failed to select skill" });
+    }
+  });
+  app.post("/api/v1/skills/toggle", requireOperatorAuth, (req, res) => {
+    const parsed = parseRequestBody(skillToggleSchema, req, res);
+    if (!parsed) return;
+    const runtime = skillRuntime.setBotActive(parsed.isBotActive, "Owner");
+    broadcast({ type: "SNAPSHOT_UPDATED" });
+    res.json({ runtime });
+  });
+  app.post("/api/v1/skills/evaluate", requireOperatorAuth, async (req, res) => {
+    const parsed = parseRequestBody(skillEvaluateSchema, req, res);
+    if (!parsed) return;
+    try {
+      const env = store.state.activeEnvironment;
+      const feedEnv = env === "LIVE" ? "LIVE" : "DEMO";
+      const rt = skillRuntime.getRuntimeState();
+      const targetEpic = (parsed.epic ?? rt.targetEpic ?? "OIL_CRUDE").toUpperCase();
+      const resTf = parsed.resolution ?? (rt.activeSkillId === "usoil_pingpong" ? "MINUTE" : "MINUTE_15");
+      if (capitalAdapter.hasActiveSession(feedEnv)) {
+        try {
+          const detail = await capitalAdapter.fetchMarketDetail(feedEnv, targetEpic);
+          mergeBrokerInstruments([detail.instrument]);
+          if (detail.quote) {
+            marketFeed.upsertQuote(feedEnv, detail.quote);
+            if (env === "PAPER") {
+              marketFeed.upsertQuote("PAPER", { ...detail.quote, source: "PAPER_SIM" });
+            }
+          }
+          const fetchedCandles = await capitalAdapter.fetchPrices(feedEnv, targetEpic, resTf, 60);
+          fetchedCandles.sort((a, b) => Date.parse(a.timestamp) - Date.parse(b.timestamp));
+          marketFeed.setCandles(feedEnv, targetEpic, resTf, fetchedCandles);
+        } catch {
+        }
+      }
+      const preferGemini = parsed.preferGemini ?? aiRegistry.getActiveProvider().providerId === "GEMINI_SDK";
+      const result = await skillRuntime.evaluateCycle({
+        environment: env,
+        epic: targetEpic,
+        resolution: resTf,
+        executeSignal: Boolean(parsed.executeSignal),
+        preferGemini,
+        actor: "Owner"
+      });
+      broadcast({ type: "SNAPSHOT_UPDATED" });
+      res.json(result);
+    } catch (err) {
+      if (err instanceof GeminiApiError) {
+        res.status(err.httpStatus).json({
+          error: err.message,
+          code: err.geminiStatus,
+          retryDelay: err.retryDelay
+        });
+        return;
+      }
+      res.status(400).json({ error: err instanceof Error ? err.message : "Skill evaluation failed" });
+    }
+  });
+  app.post("/api/v1/accounts/demo-topup", requireOperatorAuth, (req, res) => {
+    const parsed = parseRequestBody(demoTopUpSchema, req, res);
+    if (!parsed) return;
+    try {
+      const sess = req.operatorSession;
+      const result = riskOms.postDemoTopUp({
+        environment: parsed.environment,
+        amountUsd: parsed.amountUsd,
+        accountId: parsed.accountId,
+        note: parsed.note,
+        actor: sess?.actor || "Owner"
+      });
+      broadcast({ type: "SNAPSHOT_UPDATED" });
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : "Demo top-up failed" });
+    }
+  });
+  app.post("/api/v1/risk/quickcalc", requireOperatorAuth, (req, res) => {
+    const parsed = parseRequestBody(quickCalcSchema, req, res);
+    if (!parsed) return;
+    try {
+      const env = parsed.environment ?? store.state.activeEnvironment;
+      const accountId = parsed.accountId ?? store.state.accounts.find((a) => a.environment === env)?.accountId ?? "";
+      const preview = riskOms.computeQuickCalcPreview({
+        environment: env,
+        accountId,
+        epic: parsed.epic.toUpperCase(),
+        direction: parsed.direction,
+        riskMode: parsed.riskMode,
+        riskValue: parsed.riskValue,
+        entryPrice: parsed.entryPrice,
+        stopLoss: parsed.stopLoss,
+        takeProfit: parsed.takeProfit
+      });
+      res.json({ preview });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : "QuickCalc failed" });
+    }
+  });
+  app.post("/api/v1/skills/architect", requireOperatorAuth, async (req, res) => {
+    const parsed = parseRequestBody(skillArchitectSchema, req, res);
+    if (!parsed) return;
+    try {
+      const draft = await architectSkillDraft(parsed);
+      res.json(draft);
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : "Skill Architect failed" });
+    }
+  });
+  app.post("/api/v1/skills/autonomy", requireOperatorAuth, (req, res) => {
+    const parsed = parseRequestBody(skillAutonomySchema, req, res);
+    if (!parsed) return;
+    try {
+      const sess = req.operatorSession;
+      const skill = skillRuntime.setSkillAutonomy(
+        parsed.skillId,
+        parsed.autonomyMode,
+        sess?.actor || "Owner"
+      );
+      broadcast({ type: "SNAPSHOT_UPDATED" });
+      res.json({ skill, skills: skillRuntime.listSkills() });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : "Autonomy update failed" });
+    }
+  });
+  app.post("/api/v1/skills/conflict-policy", requireOperatorAuth, (req, res) => {
+    const parsed = parseRequestBody(conflictPolicySchema, req, res);
+    if (!parsed) return;
+    const sess = req.operatorSession;
+    const runtime = skillRuntime.setConflictPolicy(parsed.conflictPolicy, sess?.actor || "Owner");
+    broadcast({ type: "SNAPSHOT_UPDATED" });
+    res.json({ runtime });
+  });
+  app.post("/api/v1/skills/laser-focus", requireOperatorAuth, (req, res) => {
+    const parsed = parseRequestBody(laserFocusSchema, req, res);
+    if (!parsed) return;
+    const sess = req.operatorSession;
+    const runtime = skillRuntime.setLaserFocus(
+      parsed.enabled,
+      parsed.epic,
+      sess?.actor || "Owner"
+    );
+    broadcast({ type: "SNAPSHOT_UPDATED" });
+    res.json({ runtime });
+  });
+  app.post("/api/v1/copilot/:proposalId/resolve", requireOperatorAuth, async (req, res) => {
+    const parsed = parseRequestBody(coPilotResolveSchema, req, res);
+    if (!parsed) return;
+    try {
+      const sess = req.operatorSession;
+      const result = await skillRuntime.resolveCoPilotProposal(
+        String(req.params.proposalId),
+        parsed.decision,
+        sess?.actor || "Owner"
+      );
+      broadcast({ type: "SNAPSHOT_UPDATED" });
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : "Co-Pilot resolve failed" });
+    }
+  });
+  app.post("/api/v1/telegram/command", requireOperatorAuth, async (req, res) => {
+    const parsed = parseRequestBody(telegramCommandSchema, req, res);
+    if (!parsed) return;
+    try {
+      const sess = req.operatorSession;
+      const result = await telegramNotifier.handleIncomingCommand(
+        parsed.command,
+        sess?.actor || "Owner"
+      );
+      broadcast({ type: "SNAPSHOT_UPDATED" });
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : "Telegram command failed" });
+    }
+  });
+  app.post("/api/v1/telegram/webhook", async (req, res) => {
+    const webhookSecret = process.env.TELEGRAM_WEBHOOK_SECRET?.trim();
+    const headerSecret = String(req.headers["x-telegram-bot-api-secret-token"] ?? "");
+    if (webhookSecret) {
+      const a = Buffer.from(headerSecret);
+      const b = Buffer.from(webhookSecret);
+      if (a.length !== b.length || !crypto15.timingSafeEqual(a, b)) {
+        res.status(401).json({ error: "Invalid Telegram webhook secret token" });
+        return;
+      }
+    } else {
+      const configuredChatId = process.env.TELEGRAM_CHAT_ID?.trim();
+      const bodyObj = req.body ?? {};
+      const incomingChatId = String(
+        bodyObj.callback_query?.message?.chat?.id ?? bodyObj.message?.chat?.id ?? ""
+      );
+      if (!configuredChatId || incomingChatId !== configuredChatId) {
+        res.status(403).json({ error: "Unauthorized Telegram webhook chat context" });
+        return;
+      }
+    }
+    const update = req.body ?? {};
+    const rawCmd = update.callback_query?.data ?? update.message?.text ?? "";
+    const actor = update.callback_query?.from?.username ?? update.message?.from?.username ?? "TelegramWebhook";
+    if (!rawCmd) {
+      res.json({ ok: true, ignored: true });
+      return;
+    }
+    const result = await telegramNotifier.handleIncomingCommand(rawCmd, actor);
+    broadcast({ type: "SNAPSHOT_UPDATED" });
+    res.json(result);
+  });
+  app.get("/api/v1/ledger/trial-balance", requireOperatorAuth, (_req, res) => {
+    const batches = store.state.glBatches ?? [];
+    res.json({
+      trialBalance: computeTrialBalance(batches),
+      integrity: verifyLedgerIntegrity(batches),
+      batches
+    });
+  });
+  app.get("/api/v1/dossiers", requireOperatorAuth, (_req, res) => {
+    res.json({ dossiers: store.state.tradeDossiers ?? [] });
+  });
+  app.post("/api/v1/reference-feeds/toggle", requireOperatorAuth, async (req, res) => {
+    const parsed = parseRequestBody(referenceFeedToggleSchema, req, res);
+    if (!parsed) return;
+    referenceFeeds.setEnabled(parsed.enabled);
+    const quotes = await referenceFeeds.refreshFeeds(store.state.activeEnvironment);
+    broadcast({ type: "SNAPSHOT_UPDATED" });
+    res.json({ enabled: referenceFeeds.isEnabled(), quotes });
+  });
+  app.post("/api/v1/reference-feeds/refresh", requireOperatorAuth, async (_req, res) => {
+    const quotes = await referenceFeeds.refreshFeeds(store.state.activeEnvironment);
+    broadcast({ type: "SNAPSHOT_UPDATED" });
+    res.json({ enabled: referenceFeeds.isEnabled(), quotes });
   });
   app.post("/api/v1/leverage/sync-broker", requireOperatorAuth, async (_req, res) => {
     const env = store.state.activeEnvironment;
@@ -11634,7 +17240,7 @@ async function startServer() {
       return;
     }
     const rev = {
-      revisionId: `cfg-${crypto11.randomBytes(4).toString("hex")}`,
+      revisionId: `cfg-${crypto15.randomBytes(4).toString("hex")}`,
       scope,
       environment: scope === "RISK_POLICY" ? env : "GLOBAL",
       version: newVersion,
@@ -11979,9 +17585,18 @@ async function startServer() {
         return;
       }
       const activeAccount = store.state.accounts.find((a) => a.environment === env);
+      const allowedUniverse = store.state.atieConfig.automatedEpicsByEnv?.[env] ?? [];
+      if (allowedUniverse.length === 0) {
+        if (stateChanged) {
+          store.save();
+          broadcast({ type: "SNAPSHOT_UPDATED" });
+        }
+        return;
+      }
       for (const strat of store.state.strategies) {
         if (!strat.armedEnvironments.includes(env)) continue;
         for (const epic of strat.assignedEpics) {
+          if (!allowedUniverse.includes(epic.toUpperCase())) continue;
           const inst = store.state.instruments.find((i) => i.brokerEpic === epic);
           const quote = marketFeed.getQuote(env, epic);
           if (!inst || !quote) continue;
@@ -12105,16 +17720,18 @@ async function startServer() {
       const canAutoTradeEnv = env !== "LIVE" || Boolean(activeAccount?.liveArmed);
       const candidateEpics = Array.from(
         new Set(
-          cfg.monitoredEpics.length > 0 ? cfg.monitoredEpics : [
-            ...store.state.instruments.filter((i) => i.inWatchlist).map((i) => i.brokerEpic),
-            "GOLD",
-            "BTCUSD",
-            "EURUSD",
-            "US500",
-            "OIL_CRUDE"
-          ]
+          (cfg.automatedEpicsByEnv?.[env] ?? []).map((e) => String(e).trim().toUpperCase()).filter(Boolean)
         )
-      ).slice(0, 8);
+      );
+      if (candidateEpics.length === 0) {
+        store.save();
+        broadcast({ type: "SNAPSHOT_UPDATED" });
+        return {
+          executed: 0,
+          evaluated: 0,
+          skipped: `Owner Automated Universe for ${env} is empty \u2014 no automated new entries permitted (open positions supervised)`
+        };
+      }
       const higherRes = cfg.resolution === "MINUTE" || cfg.resolution === "MINUTE_5" || cfg.resolution === "MINUTE_15" ? "HOUR" : "DAY";
       for (const epic of candidateEpics) {
         const inst = store.state.instruments.find((i) => i.brokerEpic === epic);
@@ -12239,7 +17856,7 @@ async function startServer() {
         }
         if (analysis.verdict === "ACTIONABLE_PROPOSAL" || triggerSource === "MANUAL_TRIGGER") {
           cfg.recentDecisions.unshift({
-            decisionId: `atiedec-${crypto11.randomBytes(4).toString("hex")}`,
+            decisionId: `atiedec-${crypto15.randomBytes(4).toString("hex")}`,
             timestamp: (/* @__PURE__ */ new Date()).toISOString(),
             environment: env,
             epic,
@@ -12266,6 +17883,49 @@ async function startServer() {
     runAtieAutonomousCycle("SCHEDULED").catch(() => {
     });
   }, 25e3);
+  let isRunningSkillLoop = false;
+  setInterval(async () => {
+    if (isRunningSkillLoop) return;
+    const rt = skillRuntime.getRuntimeState();
+    if (!rt.isBotActive) return;
+    const env = store.state.activeEnvironment;
+    const feedEnv = env === "LIVE" ? "LIVE" : "DEMO";
+    if (!capitalAdapter.hasActiveSession(feedEnv) && env !== "PAPER") return;
+    isRunningSkillLoop = true;
+    try {
+      const resTf = rt.activeSkillId === "usoil_pingpong" ? "MINUTE" : "MINUTE_15";
+      if (capitalAdapter.hasActiveSession(feedEnv)) {
+        try {
+          const detail = await capitalAdapter.fetchMarketDetail(feedEnv, rt.targetEpic);
+          mergeBrokerInstruments([detail.instrument]);
+          if (detail.quote) {
+            marketFeed.upsertQuote(feedEnv, detail.quote);
+            if (env === "PAPER") {
+              marketFeed.upsertQuote("PAPER", { ...detail.quote, source: "PAPER_SIM" });
+            }
+          }
+          const candles = await capitalAdapter.fetchPrices(feedEnv, rt.targetEpic, resTf, 55);
+          candles.sort((a, b) => Date.parse(a.timestamp) - Date.parse(b.timestamp));
+          marketFeed.setCandles(feedEnv, rt.targetEpic, resTf, candles);
+        } catch {
+        }
+      }
+      await skillRuntime.monitorPingPongTick(env, rt.targetEpic);
+      const preferGemini = aiRegistry.getActiveProvider().providerId === "GEMINI_SDK";
+      await skillRuntime.evaluateCycle({
+        environment: env,
+        epic: rt.targetEpic,
+        resolution: resTf,
+        executeSignal: true,
+        preferGemini,
+        actor: `SKILL_BOT:${rt.activeSkillId}`
+      });
+      broadcast({ type: "SNAPSHOT_UPDATED" });
+    } catch {
+    } finally {
+      isRunningSkillLoop = false;
+    }
+  }, 8e3);
   if (process.env.NODE_ENV !== "production") {
     const vite = await createViteServer({
       server: { middlewareMode: true, hmr: false },
@@ -12290,10 +17950,10 @@ async function startServer() {
     });
     app.use(vite.middlewares);
   } else {
-    const distDir = path3.resolve(process.cwd(), "dist");
+    const distDir = path4.resolve(process.cwd(), "dist");
     app.use(express.static(distDir));
     app.get("*", (_req, res) => {
-      res.sendFile(path3.join(distDir, "index.html"));
+      res.sendFile(path4.join(distDir, "index.html"));
     });
   }
   server.listen(PORT, "0.0.0.0", () => {

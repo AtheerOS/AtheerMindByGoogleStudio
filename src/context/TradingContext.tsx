@@ -42,6 +42,9 @@ interface TradingContextValue {
   setSelectedResolution: (res: CandleResolution) => void;
   theme: 'dark' | 'light';
   toggleTheme: () => void;
+  zenMode: boolean;
+  setZenMode: (enabled: boolean) => void;
+  toggleZenMode: () => void;
   isOperatorAuthenticated: boolean;
   authModalOpen: boolean;
   setAuthModalOpen: (open: boolean) => void;
@@ -69,6 +72,7 @@ export function TradingProvider({ children }: { children: React.ReactNode }) {
   const [selectedEpic, setSelectedEpic] = useState('GOLD');
   const [selectedResolution, setSelectedResolution] = useState<CandleResolution>('MINUTE_15');
   const [theme, setTheme] = useState<'dark' | 'light'>('dark');
+  const [zenMode, setZenMode] = useState(false);
   const [isOperatorAuthenticated, setIsOperatorAuthenticated] = useState(false);
   const [authModalOpen, setAuthModalOpen] = useState(false);
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
@@ -103,6 +107,10 @@ export function TradingProvider({ children }: { children: React.ReactNode }) {
 
   const toggleTheme = useCallback(() => {
     setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'));
+  }, []);
+
+  const toggleZenMode = useCallback(() => {
+    setZenMode((prev) => !prev);
   }, []);
 
   // Subscribe to Firebase Auth & hydrate cloud user preferences once per session
@@ -286,7 +294,8 @@ export function TradingProvider({ children }: { children: React.ReactNode }) {
             }
             const audio = audioAlertsRef.current;
             if (audio && !audio.muted && audio.orderFilledSound) {
-              playAudioCue('FILL', audio.masterVolume);
+              const hasTpWin = msg.positions.some((p) => (p.realizedPnl ?? 0) > 0);
+              playAudioCue(hasTpWin ? 'TP' : 'FILL', audio.masterVolume);
             }
             refreshSnapshot();
           } else if (msg.type === 'SNAPSHOT_UPDATED') {
@@ -306,13 +315,68 @@ export function TradingProvider({ children }: { children: React.ReactNode }) {
     };
   }, [isOperatorAuthenticated, notify, refreshSnapshot]);
 
-  // Global Cmd+K / Ctrl+K and '/' shortcut for Symbol Search & Command Palette
+  // Harmonic alerts for newly arrived Co-Pilot proposals, Risk Breakers, or Break-Even locks
+  const prevAudioMarkersRef = useRef<{
+    pendingCoPilotCount: number;
+    cooldownUntilMs: number;
+    supervisionEventId: string | null;
+  }>({ pendingCoPilotCount: 0, cooldownUntilMs: 0, supervisionEventId: null });
+
+  useEffect(() => {
+    if (!snapshot) return;
+    const audio = snapshot.audioAlerts;
+    const pendingCount = (snapshot.coPilotProposals ?? []).filter((p) => p.status === 'PENDING').length;
+    const cooldownUntilMs = snapshot.skillRuntime?.cooldownUntilMs ?? 0;
+    const latestSupervision = snapshot.positionSupervisionEvents?.[0] ?? null;
+
+    const prev = prevAudioMarkersRef.current;
+    if (audio && !audio.muted) {
+      if (pendingCount > prev.pendingCoPilotCount && audio.signalGeneratedSound) {
+        playAudioCue('COPILOT', audio.masterVolume);
+      } else if (cooldownUntilMs > prev.cooldownUntilMs && cooldownUntilMs > Date.now() && audio.riskViolationSound) {
+        playAudioCue('RISK_BREAKER', audio.masterVolume);
+      } else if (
+        latestSupervision &&
+        latestSupervision.eventId !== prev.supervisionEventId &&
+        latestSupervision.executed &&
+        latestSupervision.action === 'MOVE_SL_BREAKEVEN' &&
+        audio.orderFilledSound
+      ) {
+        playAudioCue('BREAK_EVEN', audio.masterVolume);
+      }
+    }
+
+    prevAudioMarkersRef.current = {
+      pendingCoPilotCount: pendingCount,
+      cooldownUntilMs,
+      supervisionEventId: latestSupervision?.eventId ?? null,
+    };
+  }, [snapshot]);
+
+  // Global Cmd+K / Ctrl+K, '/', and Alt+1/2/3 workstation screen shortcuts
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
         setCommandPaletteOpen((v) => !v);
         return;
+      }
+      if (e.altKey && !e.metaKey && !e.ctrlKey) {
+        if (e.key === '1') {
+          e.preventDefault();
+          setScreen('ai_intelligence');
+          return;
+        }
+        if (e.key === '2') {
+          e.preventDefault();
+          setScreen('strategies');
+          return;
+        }
+        if (e.key === '3') {
+          e.preventDefault();
+          setScreen('portfolio');
+          return;
+        }
       }
       if (e.key === '/' && !e.metaKey && !e.ctrlKey && !e.altKey) {
         const target = e.target as HTMLElement | null;
@@ -437,6 +501,9 @@ export function TradingProvider({ children }: { children: React.ReactNode }) {
         setSelectedResolution,
         theme,
         toggleTheme,
+        zenMode,
+        setZenMode,
+        toggleZenMode,
         isOperatorAuthenticated,
         authModalOpen,
         setAuthModalOpen,

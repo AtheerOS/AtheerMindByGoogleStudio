@@ -1,3 +1,4 @@
+import { playHarmonicCue, type AudioCueKind } from '../utils/audioSynthesizer.ts';
 import type {
   ActiveTradeAction,
   ActiveTradeDecision,
@@ -14,7 +15,11 @@ import type {
   CapitalEnvironment,
   ChiefIntelligenceCycle,
   ConfigRevisionRecord,
+  ConflictResolutionPolicy,
+  CoPilotProposal,
+  GlJournalBatch,
   Instrument,
+  LedgerTransactionRecord,
   MarketQuote,
   OrderCommand,
   OrderDirection,
@@ -22,11 +27,20 @@ import type {
   Position,
   PositionSupervisionConfig,
   PositionSupervisionEvent,
+  QuickCalcPreview,
+  ReferenceFeedQuote,
   RiskPreflightRequest,
   RiskPreflightResult,
+  SkillAutonomyMode,
+  SkillEvaluationDecision,
+  SkillExecutionMode,
+  SkillProfileSummary,
+  SkillRuntimeState,
   StrategyDefinition,
   StrategyLifecycleStage,
   StrategyParameterAuditEntry,
+  TradeDossier,
+  TrialBalanceRow,
   WorkspaceLayout,
   WorkstationSnapshot,
 } from '../types/trading.ts';
@@ -221,6 +235,17 @@ export const api = {
       body: JSON.stringify({ balance }),
     }),
 
+  applyPaperCashflow: (payload: { type: 'DEPOSIT' | 'WITHDRAWAL'; amount: number; note?: string }) =>
+    apiFetch<{ account: BrokerAccount; record: LedgerTransactionRecord }>('/api/v1/paper/cashflow', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  syncLedger: () =>
+    apiFetch<{ ok: boolean; environment: BrokerEnvironment; inserted: number }>('/api/v1/ledger/sync', {
+      method: 'POST',
+    }),
+
   evaluateRisk: (req: RiskPreflightRequest) =>
     apiFetch<RiskPreflightResult>('/api/v1/risk/evaluate', {
       method: 'POST',
@@ -359,6 +384,7 @@ export const api = {
         | 'maxConcurrentPositions'
         | 'cooldownMinutes'
         | 'monitoredEpics'
+        | 'automatedEpicsByEnv'
       >
     >
   ) =>
@@ -366,6 +392,15 @@ export const api = {
       method: 'PUT',
       body: JSON.stringify(payload),
     }),
+
+  updateAutomatedUniverse: (environment: BrokerEnvironment, epics: string[]) =>
+    apiFetch<{ environment: BrokerEnvironment; epics: string[]; atieConfig: AtieAutonomousConfig }>(
+      '/api/v1/ai/universe',
+      {
+        method: 'PUT',
+        body: JSON.stringify({ environment, epics }),
+      }
+    ),
 
   getActiveTradeDecisions: () =>
     apiFetch<{ environment: BrokerEnvironment; decisions: ActiveTradeDecision[] }>(
@@ -490,33 +525,162 @@ export const api = {
       method: 'PUT',
       body: JSON.stringify({ providerId }),
     }),
+
+  getSkills: () =>
+    apiFetch<{ skills: SkillProfileSummary[]; runtime: SkillRuntimeState }>('/api/v1/skills'),
+
+  getSkill: (skillId: string) =>
+    apiFetch<{ skill: SkillProfileSummary }>(`/api/v1/skills/${encodeURIComponent(skillId)}`),
+
+  saveSkill: (skillId: string, content: string) =>
+    apiFetch<{ skill: SkillProfileSummary; skills: SkillProfileSummary[] }>(
+      `/api/v1/skills/${encodeURIComponent(skillId)}`,
+      {
+        method: 'PUT',
+        body: JSON.stringify({ content }),
+      }
+    ),
+
+  selectSkill: (payload: {
+    skillId: string;
+    targetEpic?: string;
+    lotMode?: SkillExecutionMode;
+    maxDailyTrades?: number;
+    maxSpreadPips?: number;
+  }) =>
+    apiFetch<{ runtime: SkillRuntimeState }>('/api/v1/skills/select', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  toggleSkillBot: (isBotActive: boolean) =>
+    apiFetch<{ runtime: SkillRuntimeState }>('/api/v1/skills/toggle', {
+      method: 'POST',
+      body: JSON.stringify({ isBotActive }),
+    }),
+
+  evaluateSkill: (payload: {
+    epic?: string;
+    resolution?: CandleResolution;
+    executeSignal?: boolean;
+    preferGemini?: boolean;
+  }) =>
+    apiFetch<{
+      decision: SkillEvaluationDecision;
+      firewall: { allowed: boolean; reason: string; approvedSize: number };
+      executed: boolean;
+      executionError: string | null;
+      runtime: SkillRuntimeState;
+    }>('/api/v1/skills/evaluate', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  demoTopUp: (payload: {
+    environment: 'PAPER' | 'DEMO';
+    amountUsd: number;
+    accountId?: string;
+    note?: string;
+  }) =>
+    apiFetch<{ account: BrokerAccount; batch: GlJournalBatch }>('/api/v1/accounts/demo-topup', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  quickCalcPreview: (payload: {
+    environment?: BrokerEnvironment;
+    epic: string;
+    direction: OrderDirection;
+    riskMode: 'PCT' | 'CASH';
+    riskValue: number;
+    entryPrice?: number;
+    stopLoss: number;
+    takeProfit: number;
+  }) =>
+    apiFetch<{ preview: QuickCalcPreview }>('/api/v1/risk/quickcalc', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  architectSkillDraft: (payload: {
+    prompt: string;
+    skillId?: string;
+    targetAsset?: string;
+    horizon?: 'SCALP' | 'INTRADAY' | 'SWING';
+  }) =>
+    apiFetch<{ skillId: string; content: string; usedGemini: boolean }>('/api/v1/skills/architect', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  setSkillAutonomy: (skillId: string, autonomyMode: SkillAutonomyMode) =>
+    apiFetch<{ skill: SkillProfileSummary; skills: SkillProfileSummary[] }>(
+      '/api/v1/skills/autonomy',
+      {
+        method: 'POST',
+        body: JSON.stringify({ skillId, autonomyMode }),
+      }
+    ),
+
+  setConflictPolicy: (conflictPolicy: ConflictResolutionPolicy) =>
+    apiFetch<{ runtime: SkillRuntimeState }>('/api/v1/skills/conflict-policy', {
+      method: 'POST',
+      body: JSON.stringify({ conflictPolicy }),
+    }),
+
+  setLaserFocus: (enabled: boolean, epic?: string) =>
+    apiFetch<{ runtime: SkillRuntimeState }>('/api/v1/skills/laser-focus', {
+      method: 'POST',
+      body: JSON.stringify({ enabled, epic }),
+    }),
+
+  resolveCoPilotProposal: (
+    proposalId: string,
+    decision: 'APPROVE' | 'APPROVE_HALF' | 'DISMISS'
+  ) =>
+    apiFetch<{ proposal: CoPilotProposal; executed: boolean; error: string | null }>(
+      `/api/v1/copilot/${encodeURIComponent(proposalId)}/resolve`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ decision }),
+      }
+    ),
+
+  sendTelegramCommand: (command: string) =>
+    apiFetch<{ ok: boolean; reply: string }>('/api/v1/telegram/command', {
+      method: 'POST',
+      body: JSON.stringify({ command }),
+    }),
+
+  getTrialBalance: () =>
+    apiFetch<{
+      trialBalance: TrialBalanceRow[];
+      integrity: {
+        balanced: boolean;
+        totalDebitScaled: number;
+        totalCreditScaled: number;
+        unbalancedBatchIds: string[];
+      };
+      batches: GlJournalBatch[];
+    }>('/api/v1/ledger/trial-balance'),
+
+  getDossiers: () => apiFetch<{ dossiers: TradeDossier[] }>('/api/v1/dossiers'),
+
+  toggleReferenceFeeds: (enabled: boolean) =>
+    apiFetch<{ enabled: boolean; quotes: ReferenceFeedQuote[] }>('/api/v1/reference-feeds/toggle', {
+      method: 'POST',
+      body: JSON.stringify({ enabled }),
+    }),
+
+  refreshReferenceFeeds: () =>
+    apiFetch<{ enabled: boolean; quotes: ReferenceFeedQuote[] }>('/api/v1/reference-feeds/refresh', {
+      method: 'POST',
+    }),
 };
 
 export function playAudioCue(
-  kind: 'INFO' | 'FILL' | 'ALERT' | 'CRITICAL',
+  kind: AudioCueKind,
   volumePct = 65
 ): void {
-  try {
-    const AudioCtx =
-      window.AudioContext ||
-      (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-    if (!AudioCtx) return;
-    const ctx = new AudioCtx();
-    const osc = ctx.createOscillator();
-    const gain = ctx.createGain();
-    const vol = Math.min(1, Math.max(0.02, volumePct / 100)) * 0.14;
-    gain.gain.setValueAtTime(vol, ctx.currentTime);
-    gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.28);
-    osc.type = kind === 'CRITICAL' ? 'sawtooth' : 'sine';
-    osc.frequency.setValueAtTime(
-      kind === 'FILL' ? 740 : kind === 'CRITICAL' ? 320 : kind === 'ALERT' ? 520 : 620,
-      ctx.currentTime
-    );
-    osc.connect(gain);
-    gain.connect(ctx.destination);
-    osc.start();
-    osc.stop(ctx.currentTime + 0.3);
-  } catch {
-    // Ignore audio context block before user gesture
-  }
+  playHarmonicCue(kind, volumePct);
 }

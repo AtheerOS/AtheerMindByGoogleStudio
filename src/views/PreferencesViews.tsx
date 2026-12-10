@@ -1,10 +1,12 @@
 import React, { useEffect, useState } from 'react';
-import { Cloud, Copy, RefreshCw, RotateCcw, Trash2, Volume2 } from 'lucide-react';
+import { Cloud, Copy, Radio, RefreshCw, RotateCcw, Send, Trash2, Volume2 } from 'lucide-react';
 import { useTrading } from '../context/TradingContext.tsx';
 import {
   deleteCloudJournalNote,
   listCloudJournalNotes,
+  saveCloudGlBatchSummary,
   saveCloudJournalNote,
+  saveCloudTradeDossier,
   type CloudTradeJournalNote,
 } from '../lib/firebase.ts';
 import { api, playAudioCue } from '../services/apiClient.ts';
@@ -14,6 +16,7 @@ import type {
   CapitalAllocationMode,
   ScreenId,
 } from '../types/trading.ts';
+import type { AudioCueKind } from '../utils/audioSynthesizer.ts';
 
 function SettingsNav({ active, onSelect }: { active: ScreenId; onSelect: (id: ScreenId) => void }) {
   const items: Array<{ id: ScreenId; label: string }> = [
@@ -1037,6 +1040,10 @@ export function ApplicationProfileAudioView() {
   const [noteEpic, setNoteEpic] = useState('GOLD');
   const [noteSentiment, setNoteSentiment] = useState<'BULLISH' | 'BEARISH' | 'NEUTRAL'>('NEUTRAL');
   const [noteBody, setNoteBody] = useState('');
+  const [tgCommand, setTgCommand] = useState('/status');
+  const [tgReply, setTgReply] = useState<string | null>(null);
+  const [refFeedsEnabled, setRefFeedsEnabled] = useState(true);
+  const [cloudSyncing, setCloudSyncing] = useState(false);
 
   useEffect(() => {
     if (!snapshot) return;
@@ -1191,17 +1198,54 @@ export function ApplicationProfileAudioView() {
 
             {firebaseUser && (
               <div className="pt-3 border-t border-[var(--border-subtle)] space-y-3">
-                <div className="flex items-center justify-between">
-                  <span className="font-semibold">Cloud Trade Journal ({notes.length})</span>
-                  <button
-                    type="button"
-                    disabled={notesLoading}
-                    onClick={() => void refreshNotes(firebaseUser.uid)}
-                    className="inline-flex items-center gap-1 px-2 py-1 rounded border border-[var(--border-subtle)] text-[11px]"
-                  >
-                    <RefreshCw className="w-3 h-3" />
-                    Refresh
-                  </button>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-semibold">
+                    Cloud Trade Journal ({notes.length}) &amp; Ledger/Dossier Backup
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={cloudSyncing}
+                      onClick={async () => {
+                        if (!firebaseUser) return;
+                        setCloudSyncing(true);
+                        try {
+                          const batches = (snapshot.glBatches ?? []).slice(0, 15);
+                          const dossiers = (snapshot.tradeDossiers ?? []).slice(0, 15);
+                          await Promise.all([
+                            ...batches.map((b) => saveCloudGlBatchSummary(firebaseUser.uid, b)),
+                            ...dossiers.map((d) => saveCloudTradeDossier(firebaseUser.uid, d)),
+                          ]);
+                          notify(
+                            'SUCCESS',
+                            'Synced GL Batches & Dossiers to Firestore',
+                            `${batches.length} batches · ${dossiers.length} dossiers backed up`
+                          );
+                        } catch (err) {
+                          notify(
+                            'ERROR',
+                            'Cloud ledger sync failed',
+                            err instanceof Error ? err.message : undefined
+                          );
+                        } finally {
+                          setCloudSyncing(false);
+                        }
+                      }}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-[var(--accent-teal)] text-[var(--accent-teal)] text-[11px] font-semibold disabled:opacity-40"
+                    >
+                      <Cloud className="w-3 h-3" />
+                      {cloudSyncing ? 'Syncing...' : 'Sync GL & Dossiers'}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={notesLoading}
+                      onClick={() => void refreshNotes(firebaseUser.uid)}
+                      className="inline-flex items-center gap-1 px-2 py-1 rounded border border-[var(--border-subtle)] text-[11px]"
+                    >
+                      <RefreshCw className="w-3 h-3" />
+                      Refresh
+                    </button>
+                  </div>
                 </div>
                 <form onSubmit={handleSaveNote} className="grid grid-cols-1 sm:grid-cols-4 gap-2">
                   <input
@@ -1275,17 +1319,161 @@ export function ApplicationProfileAudioView() {
             )}
           </div>
 
-          <div className="bg-[var(--bg-surface)] border border-[var(--border-subtle)] rounded-lg p-5 space-y-4">
-            <div className="flex items-center justify-between">
-              <h2 className="font-display text-sm font-semibold">Audio Alert Management</h2>
-              <button
-                type="button"
-                onClick={() => playAudioCue('FILL', volume)}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded border border-[var(--border-subtle)]"
+          {/* Bidirectional Telegram Operations Console */}
+          <div className="bg-[var(--bg-surface)] border border-[var(--border-subtle)] rounded-lg p-5 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2 className="font-display text-sm font-semibold">
+                  Bidirectional Telegram Operations Console
+                </h2>
+                <p className="text-[11px] text-[var(--text-muted)]">
+                  Dispatch operator commands directly or via authenticated Telegram bot webhook (bot token remains strictly server-side).
+                </p>
+              </div>
+              <span
+                className={`font-mono text-[11px] font-semibold ${
+                  snapshot.telegramStatus?.enabled ? 'text-[var(--positive)]' : 'text-[var(--text-muted)]'
+                }`}
               >
-                <Volume2 className="w-3.5 h-3.5" />
-                Preview Tone
+                {snapshot.telegramStatus?.enabled ? 'TELEGRAM CONNECTED' : 'LOCAL CONSOLE READY'}
+              </span>
+            </div>
+
+            <div className="flex flex-wrap gap-1.5">
+              {['/status', '/pause_all', '/flatten', '/topup_demo', '/help'].map((cmd) => (
+                <button
+                  key={cmd}
+                  type="button"
+                  onClick={async () => {
+                    setTgCommand(cmd);
+                    const res = await runAction(
+                      () => api.sendTelegramCommand(cmd),
+                      `Executed Telegram command ${cmd}`
+                    );
+                    if (res?.reply) setTgReply(res.reply);
+                  }}
+                  className="px-2.5 py-1 rounded font-mono text-[11px] bg-[var(--bg-input)] border border-[var(--border-subtle)] hover:border-[var(--accent-teal)] whitespace-nowrap"
+                >
+                  {cmd}
+                </button>
+              ))}
+            </div>
+
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                if (!tgCommand.trim()) return;
+                const res = await runAction(
+                  () => api.sendTelegramCommand(tgCommand.trim()),
+                  `Dispatched ${tgCommand.trim()}`
+                );
+                if (res?.reply) setTgReply(res.reply);
+              }}
+              className="flex items-center gap-2"
+            >
+              <input
+                type="text"
+                value={tgCommand}
+                onChange={(e) => setTgCommand(e.target.value)}
+                placeholder="/status or /approve <proposalId>"
+                className="flex-1 px-3 py-1.5 rounded bg-[var(--bg-input)] border border-[var(--border-subtle)] font-mono"
+              />
+              <button
+                type="submit"
+                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded bg-[var(--accent-teal)] text-[#04140E] font-semibold whitespace-nowrap"
+              >
+                <Send className="w-3.5 h-3.5" />
+                Dispatch
               </button>
+            </form>
+
+            {tgReply && (
+              <pre className="p-3 rounded bg-[var(--bg-input)] border border-[var(--border-subtle)] font-mono text-[11px] whitespace-pre-wrap text-[var(--text-secondary)]">
+                {tgReply}
+              </pre>
+            )}
+          </div>
+
+          {/* Optional External Reference Feeds */}
+          <div className="bg-[var(--bg-surface)] border border-[var(--border-subtle)] rounded-lg p-5 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Radio className="w-4 h-4 text-[var(--accent-teal)]" />
+                <div>
+                  <h2 className="font-display text-sm font-semibold">
+                    External Reference Feeds (Read-Only Macro Basis)
+                  </h2>
+                  <p className="text-[11px] text-[var(--text-muted)]">
+                    Pluggable public order-flow &amp; futures basis reference (degrades cleanly to OTC synthetic flow when offline).
+                  </p>
+                </div>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const next = !refFeedsEnabled;
+                    setRefFeedsEnabled(next);
+                    void runAction(
+                      () => api.toggleReferenceFeeds(next),
+                      `Reference feeds ${next ? 'enabled' : 'disabled'}`
+                    );
+                  }}
+                  className={`px-3 py-1.5 rounded border font-mono text-[11px] font-semibold ${
+                    refFeedsEnabled
+                      ? 'border-[var(--positive)] text-[var(--positive)]'
+                      : 'border-[var(--border-subtle)] text-[var(--text-muted)]'
+                  }`}
+                >
+                  {refFeedsEnabled ? 'FEEDS: ON' : 'FEEDS: OFF'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    void runAction(() => api.refreshReferenceFeeds(), 'Refreshed external reference feeds')
+                  }
+                  className="inline-flex items-center gap-1 px-3 py-1.5 rounded border border-[var(--border-subtle)] hover:border-[var(--accent-teal)]"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  Refresh
+                </button>
+              </div>
+            </div>
+            {(snapshot.referenceFeeds ?? []).length > 0 && (
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 font-mono text-[11px] tabular-nums">
+                {snapshot.referenceFeeds!.map((rf) => (
+                  <div
+                    key={rf.symbol}
+                    className="p-2.5 rounded bg-[var(--bg-input)] border border-[var(--border-subtle)] flex items-center justify-between"
+                  >
+                    <span>
+                      {rf.source} · {rf.symbol} → {rf.mappedEpic}
+                    </span>
+                    <span className="text-[var(--accent-teal)]">
+                      {rf.lastPrice} · {rf.status}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          <div className="bg-[var(--bg-surface)] border border-[var(--border-subtle)] rounded-lg p-5 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h2 className="font-display text-sm font-semibold">Audio Alert Management (Web Audio Harmonic Chimes)</h2>
+              <div className="flex flex-wrap items-center gap-1.5">
+                {(['FILL', 'TP', 'BREAK_EVEN', 'COPILOT', 'RISK_BREAKER'] as AudioCueKind[]).map((cue) => (
+                  <button
+                    key={cue}
+                    type="button"
+                    onClick={() => playAudioCue(cue, volume)}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-[var(--border-subtle)] hover:border-[var(--accent-teal)] font-mono text-[11px] whitespace-nowrap"
+                  >
+                    <Volume2 className="w-3 h-3" />
+                    {cue}
+                  </button>
+                ))}
+              </div>
             </div>
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 items-center">
               <div>

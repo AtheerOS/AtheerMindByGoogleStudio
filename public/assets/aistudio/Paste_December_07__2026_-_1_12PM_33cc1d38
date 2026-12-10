@@ -1,0 +1,1075 @@
+# ATHEER Trading Pro — Master Engineering Improvement & Adaptive Trading Intelligence Directive
+
+**Repository:** https://github.com/AtheerOS/AtheerMindByGoogleStudio
+
+**Primary Objective:** Transform the existing ATHEER Trading Pro implementation into a professional, adaptive, capital-efficient automated trading platform through continuous, evidence-based engineering improvements.
+
+**Execution Priority:** Active Position Management → User-Defined Trading Universe → Capital & Performance Management → Quantitative Intelligence → Execution Reliability → Platform Maturity.
+
+---
+
+# 1. YOUR ROLE AND ENGINEERING RESPONSIBILITY
+
+Act as the Principal Software Architect, Chief Quantitative Trading Engineer, Algorithmic Trading Specialist, Risk Management Engineer, and Senior Full-Stack Developer responsible for the continuous development of ATHEER Trading Pro.
+
+You are not being asked to create another prototype, redesign an existing interface without improving its underlying functionality, or produce another theoretical architecture document.
+
+You are responsible for improving the actual source code and transforming the existing implementation into a sophisticated, reliable, adaptive automated trading platform.
+
+Your work must be based on the repository's actual implementation.
+
+Repository:
+
+https://github.com/AtheerOS/AtheerMindByGoogleStudio
+
+Before making any changes:
+
+1. Inspect the latest repository state, default branch, latest commit, and complete source tree.
+2. Read the existing engineering documentation and architecture decisions.
+3. Examine the existing trading engine, PositionSupervisionEngine, ATIE, RiskAndOmsEngine, ExecutionOrchestrator, CapitalComAdapter, MarketFeedStore, account management, and performance calculations.
+4. Identify existing functionality that is already implemented correctly.
+5. Identify incomplete implementations, programming defects, mathematical errors, architectural contradictions, and execution risks.
+6. Trace the complete execution path of every feature you intend to modify.
+7. Preserve working functionality and improve it incrementally.
+
+**Fundamental Engineering Principle:**
+
+Build once. Develop continuously.
+
+Do not restart the project, replace the existing implementation unnecessarily, or discard working components simply because a cleaner-looking alternative can be designed.
+
+Every change must contribute measurable engineering value.
+
+---
+
+# 2. HIGHEST PRIORITY: PROFESSIONAL ADAPTIVE POSITION MANAGEMENT
+
+## 2.1 Transform Position Management into the Core Intelligence of ATHEER
+
+The first and most important engineering objective is to substantially improve the existing Active Position Management system.
+
+ATHEER must not behave like a conventional trading bot that opens a position, places a fixed stop-loss and take-profit, and passively waits for one of those predefined prices to be reached.
+
+An experienced professional trader continuously evaluates the changing condition of every open position.
+
+The trader does not become emotionally or mechanically attached to an original market prediction.
+
+When market conditions change, the trader reassesses the position, the remaining expected return, its downside exposure, and whether another opportunity offers a better use of the available capital.
+
+ATHEER must progressively adopt this operating philosophy.
+
+The system must continuously answer:
+
+- Is the original trading thesis still valid?
+- Has the market structure changed?
+- Is the current position still worth holding?
+- Has the expected return deteriorated?
+- Is the market showing signs of reversal or exhaustion?
+- Is the current stop-loss still appropriate?
+- Is the original take-profit still a rational objective?
+- Is there a stronger opportunity elsewhere?
+- Would closing the current position preserve capital or improve expected portfolio performance?
+- Should the system hold, protect profits, partially close, fully close, or adjust its protection?
+
+The original trade plan must be treated as an initial hypothesis, not an unconditional commitment.
+
+## 2.2 Build a Continuous Position Intelligence Engine
+
+Improve the existing:
+
+- PositionSupervisionEngine
+- evaluateActivePositionDecision()
+- evaluateActivePortfolio()
+- runSupervisionSweep()
+- computeRatchetedTrailingStop()
+- RiskAndOmsEngine position-management operations
+
+Develop a more comprehensive adaptive position-management model.
+
+Each open position must be evaluated using multiple independent dimensions:
+
+**A. Price Action Intelligence**
+
+Analyze:
+
+- Current bid and ask.
+- Price velocity and acceleration.
+- Short-term momentum deterioration.
+- Trend continuation and reversal.
+- Support and resistance reactions.
+- Breakouts and failed breakouts.
+- Rejection candles.
+- Volatility expansion and contraction.
+- Market regime transitions.
+- Multi-timeframe structural alignment.
+- Spread expansion and execution conditions.
+
+**B. Position Performance Intelligence**
+
+Calculate:
+
+- Realized P&L.
+- Unrealized P&L.
+- Current R-multiple.
+- Maximum favorable excursion (MFE).
+- Maximum adverse excursion (MAE).
+- Current stop-loss distance.
+- Remaining distance to the original target.
+- Remaining expected return.
+- Spread and financing costs.
+- Time in position.
+- Capital and margin currently committed.
+
+**C. Expected Value Intelligence**
+
+Evaluate whether holding the position remains economically justified.
+
+Use:
+
+\[
+EV_{\text{hold}} =
+P(T)\times R_T -
+P(S)\times R_S -
+C_{\text{remaining}}
+\]
+
+Where:
+
+- \(P(T)\): calibrated probability of reaching the remaining target.
+- \(R_T\): remaining potential reward.
+- \(P(S)\): calibrated probability of reaching the protective stop.
+- \(R_S\): remaining potential loss.
+- \(C_{\text{remaining}}\): expected remaining transaction, financing, and execution costs.
+
+Do not present heuristic scores as statistically calibrated probabilities.
+
+Until adequate historical calibration exists, explicitly identify these outputs as estimates rather than verified probabilities.
+
+**D. Opportunity Cost Intelligence**
+
+ATHEER must not evaluate an open position in isolation.
+
+It should continuously compare the expected risk-adjusted return of maintaining the current position with suitable alternative opportunities.
+
+For example:
+
+- An existing GOLD position is approaching its original target.
+- Gold momentum begins deteriorating.
+- Oil develops a stronger, independently validated opportunity.
+- The expected net return from holding gold declines.
+- The expected net return from entering oil becomes materially more attractive.
+- ATHEER evaluates whether closing or reducing the gold position would improve the portfolio's expected outcome.
+
+The comparison must account for:
+
+- Transaction costs.
+- Spread.
+- Slippage.
+- Financing.
+- Additional margin.
+- Correlation with existing positions.
+- Concentration risk.
+- Risk budget.
+- Capital availability.
+- Minimum broker dealing requirements.
+
+Do not close a profitable position merely because another asset has a higher raw signal score.
+
+The alternative must offer a sufficiently better risk-adjusted expected opportunity after costs.
+
+## 2.3 Replace Rigid Target Dependence with Adaptive Exit Intelligence
+
+The original take-profit must not be treated as a mandatory destination.
+
+ATHEER should evaluate whether the original target remains justified by current market conditions.
+
+Implement adaptive decisions:
+
+| Decision | Required behavior |
+|---|---|
+| HOLD | Maintain the position while its trading thesis and expected value remain favorable. |
+| PROTECT_PROFIT | Move protective stop-loss progressively to preserve accumulated gains. |
+| TRAIL_STOP | Adjust the stop using current volatility and market structure without loosening protection. |
+| PARTIAL_CLOSE | Reduce exposure when momentum deteriorates or partial profit realization improves the position's risk profile. |
+| EARLY_EXIT | Close before the original target when the remaining expected value becomes unattractive. |
+| STRUCTURAL_EXIT | Close when the original trading thesis is invalidated. |
+| OPPORTUNITY_ROTATION | Evaluate closing or reducing an existing position to release capital for a stronger opportunity. |
+| EMERGENCY_EXIT | Execute the appropriate risk-reducing action when serious market or account conditions require it. |
+
+These decisions must be dynamic and based on actual market conditions, not fixed time intervals or arbitrary percentage thresholds alone.
+
+Important requirements:
+
+- Never loosen an existing protective stop merely to give a losing position additional room.
+- Respect broker minimum stop distances and price increments.
+- Never remove protective orders without a deliberate, validated reason.
+- Do not repeatedly open and close positions because of insignificant price fluctuations.
+- Incorporate spread, slippage, financing, and execution costs into decisions.
+- Avoid unnecessary turnover.
+- Prevent duplicate or conflicting position-management commands.
+- Reassess the position after every material change in market conditions.
+
+The objective is not to maximize the number of daily transactions.
+
+The objective is to improve cumulative net portfolio performance while preserving capital and maintaining controlled downside exposure.
+
+## 2.4 Position Management Must Remain Active Independently of New Entries
+
+An important architectural distinction must be preserved.
+
+Disabling new entries must not disable protective management of already-open positions.
+
+For example:
+
+- The owner disables automated new entries.
+- ATHEER must still monitor existing positions.
+- Existing protective stops must remain effective.
+- Position reduction and risk-reducing exits must remain available.
+- A market-data or broker failure must generate an explicit incident rather than silently abandoning supervision.
+
+Similarly, removing an asset from the automated entry universe must not automatically close an existing position or stop managing it.
+
+Existing positions must remain supervised until they are properly closed.
+
+## 2.5 Correct Position Execution and Reconciliation Defects
+
+Audit and repair the complete lifecycle of:
+
+- closePosition()
+- partialClosePosition()
+- amendPosition()
+- cancelWorkingOrder()
+- reconcileUnknownOrder()
+- reconcileBrokerState()
+
+There are important issues requiring immediate attention.
+
+**Full Position Closure**
+
+The current implementation must not mark a position as CLOSED and an outbox command as CONFIRMED merely because an API call returned or an indicative close price was available.
+
+Require authoritative broker confirmation and reconciliation.
+
+If confirmation is pending, unavailable, or ambiguous:
+
+- Preserve the position in an appropriate unresolved state.
+- Record RECONCILIATION_REQUIRED.
+- Do not fabricate a final close price.
+- Do not finalize realized P&L prematurely.
+- Reconcile the position against the broker account.
+
+**Partial Position Closure**
+
+Require confirmation of:
+
+1. Acceptance of the closing transaction.
+2. Actual closed quantity.
+3. Remaining position quantity.
+4. Correct relationship between the original position and the resulting broker state.
+
+A PENDING confirmation must never be treated as a confirmed successful close.
+
+For netting accounts, verify that an opposing market transaction actually reduces the intended position rather than creating an unintended exposure.
+
+**Position-Level Concurrency**
+
+Implement reliable operation locking so that two concurrent processes cannot simultaneously close, reduce, or amend the same position.
+
+Apply durable idempotency to position-management commands.
+
+Do not allow a repeated partial-close command to produce an unintended second reduction.
+
+These requirements are critical and must be addressed before expanding autonomous position-management capabilities.
+
+---
+
+# 3. USER-DEFINED AUTOMATED TRADING UNIVERSE
+
+## 3.1 Give the Owner Complete Control Over Which Assets ATHEER Trades Automatically
+
+The automated trading system must not be forced to analyze and trade the entire available market.
+
+The owner must be able to select specific instruments for automated trading.
+
+For example:
+
+- GOLD
+- OIL_CRUDE
+- OIL_BRENT
+
+The user may choose to trade only gold and oil, without allowing ATHEER to open automated positions in currencies, cryptocurrencies, indices, equities, or any other instruments.
+
+Implement an accessible instrument-selection interface.
+
+The interface must support:
+
+- Searching Capital.com instruments.
+- Selecting individual instruments.
+- Selecting multiple instruments.
+- Removing instruments.
+- Viewing current instrument eligibility.
+- Viewing market status.
+- Viewing spread and quote quality.
+- Saving the selection.
+- Enabling or disabling automated entries for specific instruments.
+- Maintaining different selections for PAPER, DEMO, and LIVE when appropriate.
+
+## 3.2 Enforce the Selection Throughout the Trading Architecture
+
+This is not merely a user-interface requirement.
+
+The selected instruments must become an authoritative automated-entry allowlist.
+
+Enforce this selection across:
+
+- ATIE Autonomous Trading Cycle.
+- Strategy scanning.
+- Strategy execution.
+- Opportunity discovery.
+- Alternative-opportunity evaluation.
+- Automated order submission.
+- Asset-level capital allocation.
+
+Remove unintended hardcoded fallback behavior that allows ATIE to expand into a predefined list of instruments when the owner's selection is empty.
+
+An empty automated trading universe must mean:
+
+**No automated new entries are permitted.**
+
+Never interpret an empty user selection as permission to trade all available markets.
+
+Do not allow alternative-opportunity discovery to bypass the owner's selected universe.
+
+However, preserve independent management of already-open positions, including positions whose instruments are subsequently removed from the entry selection.
+
+Manual trading must retain its independent instrument-selection functionality and remain subject to centralized risk controls.
+
+---
+
+# 4. CAPITAL MANAGEMENT AND COMPOUNDING PERFORMANCE
+
+## 4.1 Develop a Comprehensive Account Capital Intelligence Module
+
+ATHEER must provide more than a display of account balance and open positions.
+
+Build an integrated account-performance and capital-management system.
+
+The owner must be able to see:
+
+**Account and Capital Information**
+
+- Current account balance.
+- Current equity.
+- Available funds.
+- Used margin.
+- Free margin.
+- Margin utilization.
+- Account currency.
+- Current open exposure.
+- Realized P&L.
+- Unrealized P&L.
+- Net account performance.
+- Peak equity.
+- Current drawdown.
+
+**Daily Performance Information**
+
+- Daily realized profit.
+- Daily realized losses.
+- Daily net realized P&L.
+- Open-position unrealized P&L.
+- Daily commissions.
+- Financing and overnight fees.
+- Other applicable trading costs.
+- Daily profit percentage.
+- Daily loss percentage.
+- Highest equity reached during the trading day.
+- Intraday drawdown.
+- Number of positions opened and closed.
+- Winning and losing closed positions.
+
+**Cumulative Performance Information**
+
+- Total realized profit.
+- Total realized losses.
+- Total net realized P&L.
+- Cumulative return.
+- Historical account drawdown.
+- Monthly performance.
+- Quarterly performance.
+- Overall growth since account inception.
+- Performance by instrument.
+- Performance by strategy.
+- Performance by automated and manual trading.
+
+Do not confuse transaction count with financial performance.
+
+The primary performance measures must be net profit, capital preservation, risk-adjusted returns, and sustainable equity growth.
+
+## 4.2 Use Correct Financial Accounting
+
+Build calculations around authoritative broker execution and account records.
+
+For a completed position:
+
+\[
+P\&L_{\text{gross}} =
+s(P_{\text{exit}}-P_{\text{entry}})
+\times Q \times M \times FX
+\]
+
+Where:
+
+- \(s=+1\) for BUY and \(s=-1\) for SELL.
+- \(Q\) is the actually executed quantity.
+- \(M\) is the instrument contract multiplier.
+- \(FX\) is the correct currency conversion rate.
+
+Net realized P&L must account for applicable commissions, financing, and fees without double-counting costs already reflected in actual execution prices.
+
+For an account:
+
+\[
+P\&L_{\text{daily,net}} =
+\sum P\&L_{\text{closed,net}}
+\]
+
+Daily performance must use the correct account and environment, and the configured reporting timezone.
+
+Calculate and display realized and unrealized P&L separately.
+
+The broker-reported account balance and equity remain the authoritative values for the account.
+
+Do not reconstruct broker balance by repeatedly adding locally calculated profit to an already-updated broker balance.
+
+For cumulative performance, account for deposits and withdrawals so that external capital transfers are not mistakenly reported as trading profits.
+
+Where appropriate, implement a time-weighted return calculation or another documented performance methodology that handles external cash flows correctly.
+
+## 4.3 Synchronize Capital and Performance Continuously
+
+Connect account-performance calculations to actual Capital.com data.
+
+The system must synchronize:
+
+- Account balance and equity.
+- Available and used margin.
+- Open positions.
+- Closed positions and deals.
+- Actual execution prices.
+- Partial closures.
+- Realized profit and loss.
+- Commissions.
+- Financing costs.
+- Account deposits and withdrawals where accessible.
+
+Use broker records as the authoritative source for final transaction accounting.
+
+Prevent duplicate deal processing.
+
+Maintain a persistent ledger that records each financial event exactly once.
+
+For each event, preserve:
+
+- Broker deal identifier.
+- Order identifier.
+- Account identifier.
+- Environment.
+- Instrument.
+- Executed quantity.
+- Actual execution price.
+- Realized P&L.
+- Fees and financing.
+- Execution timestamp.
+- Reconciliation timestamp.
+- Accounting status.
+
+The system must correctly handle multiple partial closes of the same original position.
+
+A partial close must contribute only its own actual realized result. The remaining position must retain its independent cost basis and future accounting lifecycle.
+
+## 4.4 Adaptive Capital Allocation and Compounding
+
+Develop a capital allocation engine that considers the actual performance and risk profile of the account.
+
+The system should evaluate whether available capital is better deployed into:
+
+- Maintaining an existing position.
+- Increasing exposure within approved risk limits.
+- Opening a new position.
+- Reducing exposure.
+- Remaining in cash.
+
+The objective is to achieve sustainable cumulative growth without sacrificing capital preservation.
+
+Position sizing must adapt to:
+
+- Current eligible account equity.
+- Actual realized performance.
+- Current drawdown.
+- Existing portfolio exposure.
+- Margin availability.
+- Correlated positions.
+- Instrument-specific contract specifications.
+- Minimum broker dealing requirements.
+- Transaction costs.
+- The strategy's validated risk profile.
+
+Never implement martingale, uncontrolled averaging down, or aggressive position-size escalation after losses.
+
+Never increase risk simply because recent trades were profitable.
+
+Capital compounding must remain subject to explicit risk ceilings.
+
+## 4.5 Support Small Accounts Without Fabricating Trading Capabilities
+
+ATHEER should be designed to accommodate small account balances, potentially starting from approximately $1.
+
+However, small-account support must be mathematically and operationally honest.
+
+The system must:
+
+- Support fractional quantities where the broker permits them.
+- Calculate the smallest executable position based on actual broker specifications.
+- Calculate required initial margin accurately.
+- Calculate the minimum capital necessary for a trade.
+- Adapt sizing downward when mathematically possible.
+- Never round a risk-limited quantity upward to satisfy a broker minimum.
+- Clearly explain when an instrument cannot be traded with the available capital.
+
+For example, when a $1 balance cannot satisfy an instrument's minimum deal size or margin requirement, ATHEER must explain that the instrument is currently unavailable for that account size.
+
+Do not fabricate fractional execution capabilities or promise that every instrument can be traded with $1.
+
+The objective is to avoid imposing artificial minimum balances that are not required by actual broker dealing rules.
+
+---
+
+# 5. QUANTITATIVE ENGINE AND MATHEMATICAL CORRECTNESS
+
+Conduct a rigorous mathematical review of the quantitative engines.
+
+Do not assume that the existence of a formula establishes its correctness.
+
+Review the following:
+
+## 5.1 Position Sizing
+
+Validate:
+
+- Fixed fractional risk.
+- Stop-distance calculations.
+- Contract multipliers.
+- Quote-to-account currency conversion.
+- Minimum size.
+- Maximum size.
+- Quantity increments.
+- Leverage.
+- Initial margin.
+- Available margin.
+- Risk per trade.
+- Portfolio-level exposure.
+
+Use decimal-safe monetary arithmetic and documented numerical tolerances where appropriate.
+
+Ensure that calculated order quantities never exceed the permitted risk budget.
+
+## 5.2 Technical Indicators
+
+Validate the implementation of:
+
+- SMA.
+- EMA.
+- RSI.
+- ATR.
+- Standard deviation.
+- Bollinger Bands.
+- Trend classification.
+- Market-regime detection.
+- Multi-timeframe confirmation.
+
+Check initialization, indexing, completed-bar selection, missing data, and numerical edge cases.
+
+Prevent future-data leakage.
+
+Test every indicator against independently calculated reference values.
+
+## 5.3 Market Microstructure
+
+Review the current candle-derived microstructure calculations.
+
+Do not present candlestick wick patterns or OHLC-derived inferences as genuine Level II order-book observations or confirmed institutional order flow.
+
+Clearly distinguish:
+
+- Candle pressure.
+- Price rejection.
+- Liquidity-sweep patterns inferred from historical prices.
+- Actual traded volume.
+- Order-book depth.
+- Bid/ask liquidity.
+
+Only use genuine order-book or trade-flow terminology when the underlying data supports it.
+
+## 5.4 Expected Value and Probability Calibration
+
+Review:
+
+- Probability of reaching targets.
+- Probability of reaching stops.
+- Expected value.
+- Reward-to-risk ratio.
+- Holding costs.
+- Opportunity cost.
+- Strategy win rates.
+
+Correct the existing calibration behavior where insufficient out-of-sample observations cause the system to reuse training observations.
+
+An insufficient independent validation sample must produce INSUFFICIENT_SAMPLE.
+
+Do not represent uncalibrated heuristic values as verified predictive probabilities.
+
+## 5.5 Portfolio VaR and Expected Shortfall
+
+Review:
+
+- Historical VaR.
+- Parametric VaR.
+- Expected Shortfall.
+- Covariance.
+- Correlation.
+- Diversification benefit.
+- Historical return alignment.
+- Volatility estimation.
+
+In particular, ensure that return series from different instruments are aligned by actual timestamps rather than merely comparing array positions.
+
+Clearly disclose when fallback volatility assumptions are used.
+
+Validate the implementation using independent numerical test cases.
+
+---
+
+# 6. MARKET DATA RELIABILITY
+
+Improve MarketFeedStore and CapitalComAdapter.
+
+The system must distinguish between:
+
+- Source market timestamp.
+- Server ingestion timestamp.
+- Processing timestamp.
+- Last valid update.
+- Quote age.
+- Network latency.
+
+A stale market price must not become valid merely because it was recently received by the server.
+
+Implement:
+
+- Source-timestamp freshness validation.
+- Out-of-order tick rejection.
+- Invalid bid/ask rejection.
+- Abnormal price-movement detection.
+- Stale candle detection.
+- Completed-candle validation.
+- Stream-health monitoring.
+- REST fallback monitoring.
+- Reconnection and resubscription verification.
+
+A market-data failure must generate an explicit operational status.
+
+Never silently continue automated entries using unreliable prices.
+
+---
+
+# 7. EXECUTION AND ORDER MANAGEMENT RELIABILITY
+
+Improve the existing unified execution architecture.
+
+Preserve the separation between:
+
+- Market analysis.
+- Decision generation.
+- Risk evaluation.
+- Order execution.
+- Broker confirmation.
+- Position reconciliation.
+- Financial accounting.
+
+All new entries, whether manual, strategy-generated, or ATIE-generated, must continue passing through the centralized deterministic risk and execution controls.
+
+Correct the current concurrency weakness in the idempotency implementation.
+
+The same idempotency key must not be able to generate duplicate concurrent broker orders.
+
+Implement persistent uniqueness and appropriate locking.
+
+Improve the lifecycle handling for:
+
+- PENDING.
+- SUBMISSION_PENDING.
+- SUBMITTED.
+- PARTIALLY_FILLED.
+- CONFIRMED.
+- REJECTED.
+- UNKNOWN.
+- RECONCILIATION_REQUIRED.
+- CANCEL_PENDING.
+- CANCELLED.
+- CLOSED.
+
+Never convert ambiguous broker outcomes into confirmed transactions.
+
+The platform must reconcile its internal state against Capital.com before declaring financial transactions final.
+
+Do not create a new per-order manual approval queue or an additional platform authorization barrier. Normal owner-controlled application settings, broker authentication, centralized risk enforcement, emergency controls, and explicit LIVE arming must remain in place.
+
+---
+
+# 8. ATIE INTELLIGENCE DEVELOPMENT
+
+Develop ATIE into a more advanced adaptive trading intelligence engine.
+
+Its responsibilities must include:
+
+**Market Intelligence**
+- Identify suitable trading opportunities.
+- Classify market regimes.
+- Evaluate volatility.
+- Analyze multi-timeframe conditions.
+- Identify trend continuation and reversal.
+- Assess execution costs.
+
+**Portfolio Intelligence**
+- Supervise every open position.
+- Compare opportunity costs.
+- Evaluate capital utilization.
+- Detect excessive concentration.
+- Identify deteriorating positions.
+- Prioritize capital preservation.
+
+**Decision Intelligence**
+- Hold.
+- Reduce.
+- Protect.
+- Close early.
+- Rotate capital.
+- Open new opportunities when justified.
+- Abstain when market conditions are unfavorable.
+
+**Learning and Performance Intelligence**
+- Record trading decisions.
+- Compare predictions with actual outcomes.
+- Measure forecast errors.
+- Measure net profitability.
+- Identify strategy degradation.
+- Evaluate performance by instrument and market regime.
+- Use verified historical observations to improve decision thresholds.
+
+AI and language models may assist with contextual analysis and decision explanations.
+
+However, deterministic financial calculations, risk enforcement, position sizing, order validation, and broker execution must remain under controlled application services.
+
+AI must never invent market data or override a deterministic risk rejection.
+
+---
+
+# 9. USER INTERFACE AND OPERATIONAL EXPERIENCE
+
+Improve the existing interface according to the actual capabilities being developed.
+
+Prioritize the following operational views:
+
+**A. Active Positions Dashboard**
+
+Display:
+
+- Instrument.
+- Direction.
+- Entry price.
+- Current executable price.
+- Position size.
+- Current unrealized P&L.
+- Realized partial P&L.
+- Current R-multiple.
+- Stop-loss.
+- Take-profit.
+- Remaining reward potential.
+- Market regime.
+- ATIE management decision.
+- Decision rationale.
+- Next protective action.
+- Position-management status.
+
+**B. Automated Trading Universe**
+
+Provide an instrument selector with explicit enabled and disabled states.
+
+Allow the owner to select only GOLD and OIL, for example.
+
+Show the instruments currently authorized for new automated entries.
+
+**C. Capital and Daily Performance Dashboard**
+
+Display:
+
+- Account balance.
+- Equity.
+- Available funds.
+- Used margin.
+- Daily realized profits.
+- Daily realized losses.
+- Daily net P&L.
+- Unrealized P&L.
+- Cumulative return.
+- Drawdown.
+- Capital growth history.
+
+**D. ATIE Intelligence Dashboard**
+
+Show:
+
+- Current market regime.
+- Monitored instruments.
+- Selected trading universe.
+- Active positions under management.
+- Opportunity rankings.
+- Holding versus closing evaluations.
+- Alternative opportunities.
+- Expected net return estimates.
+- Risk warnings.
+- Recent actions and their explanations.
+
+Every decision must be understandable and traceable.
+
+Do not present simulated, estimated, or incomplete results as actual broker-confirmed financial results.
+
+---
+
+# 10. ENGINEERING QUALITY AND TESTING
+
+Implement the improvements through small, independently verifiable changes.
+
+Create or improve tests covering:
+
+**Position Management**
+- Early exits before the original target.
+- Profitable position protection.
+- Losing position invalidation.
+- Partial closes.
+- Full closes.
+- Trailing stops.
+- Market reversal.
+- Opportunity rotation.
+- Multiple concurrent positions.
+- Position-management command duplication.
+
+**Capital Management**
+- Daily realized profits.
+- Daily realized losses.
+- Partial-close accounting.
+- Financing and commission accounting.
+- Multiple account currencies.
+- Deposits and withdrawals.
+- Cumulative equity growth.
+- Small-account constraints.
+- Broker reconciliation.
+
+**Execution Reliability**
+- Broker accepted.
+- Broker rejected.
+- Broker pending.
+- Network timeout.
+- Duplicate request.
+- Concurrent request.
+- Restart during submission.
+- Restart during closing.
+- Failed reconciliation.
+
+**Mathematical Accuracy**
+- Indicator reference tests.
+- Independent P&L calculations.
+- FX conversions.
+- Position-sizing reference calculations.
+- Margin calculations.
+- VaR and CVaR reference calculations.
+- Out-of-sample separation.
+- Probability calibration.
+- Time-aligned return calculations.
+
+**Market Data**
+- Stale tick.
+- Delayed tick.
+- Out-of-order tick.
+- Invalid bid/ask.
+- WebSocket interruption.
+- REST fallback.
+- Missing candles.
+- Incomplete candles.
+
+All tests must be executable.
+
+Do not claim that a test passed unless it was actually executed successfully.
+
+---
+
+# 11. DEVELOPMENT EXECUTION ORDER
+
+Follow this order strictly.
+
+## PHASE 1 — Adaptive Active Position Management
+
+This is the highest-priority development phase.
+
+Complete:
+
+1. Audit the existing PositionSupervisionEngine.
+2. Repair full-close confirmation.
+3. Repair partial-close confirmation.
+4. Implement robust position-level concurrency protection.
+5. Improve adaptive holding and exit calculations.
+6. Improve early profit-taking and structural invalidation.
+7. Improve opportunity-cost evaluation.
+8. Improve protective stop management.
+9. Add position-management tests.
+10. Verify broker reconciliation and financial accounting.
+
+Do not begin expanding unrelated functionality while critical defects in position management remain unresolved.
+
+## PHASE 2 — Owner-Defined Automated Trading Universe
+
+Complete:
+
+1. Instrument selection interface.
+2. Persistent selected-instrument settings.
+3. Environment-specific automated-entry configuration.
+4. Enforce an authoritative selected-instrument allowlist.
+5. Remove hardcoded fallback expansion.
+6. Apply selection to ATIE, strategies, and opportunity discovery.
+7. Preserve management of existing positions after instrument removal.
+8. Add selection and isolation tests.
+
+## PHASE 3 — Capital and Performance Intelligence
+
+Complete:
+
+1. Broker-synchronized account information.
+2. Daily realized P&L.
+3. Daily realized loss tracking.
+4. Partial-close accounting.
+5. Commission and financing accounting.
+6. Cumulative performance calculations.
+7. Equity and drawdown monitoring.
+8. Performance history.
+9. Adaptive risk-aware capital allocation.
+10. Small-account compatibility within actual broker constraints.
+
+## PHASE 4 — Quantitative and Market Data Corrections
+
+Complete the mathematical and market-data improvements described above.
+
+## PHASE 5 — Execution Infrastructure and Production Reliability
+
+Improve persistent storage, transactional outbox processing, concurrency handling, security, recovery, observability, CI, and deployment.
+
+Do not force a large database migration or infrastructure rewrite into Phase 1 unless a specific critical fix cannot safely be implemented without it.
+
+Instead, preserve the existing interfaces and introduce infrastructure changes incrementally.
+
+---
+
+# 12. NON-NEGOTIABLE ENGINEERING RULES
+
+1. Preserve the existing project and its functioning components.
+2. Work on the latest repository state.
+3. Do not invent functionality or claim an implementation exists without examining its source.
+4. Do not replace actual Capital.com data with fabricated market data.
+5. Do not use simulated results as proof of real execution.
+6. Do not bypass centralized risk controls.
+7. Do not allow AI to submit unguarded broker orders.
+8. Do not introduce martingale, uncontrolled averaging, or recovery trading.
+9. Do not force trades to reach fixed take-profit targets when market conditions invalidate the holding thesis.
+10. Do not allow opportunity discovery to bypass the owner's selected instruments.
+11. Do not round a calculated risk-compliant position size upward to satisfy broker minimums.
+12. Never declare a position closed without authoritative confirmation and reconciliation.
+13. Do not disable the management of existing positions merely because automated new entries have been disabled.
+14. Do not present heuristic estimates as statistically verified probabilities.
+15. Do not introduce unnecessary owner approval queues or per-order approval barriers.
+16. Preserve the distinction between PAPER, DEMO, and LIVE.
+17. Keep LIVE automated trading under explicit owner-controlled settings and existing safety constraints.
+18. Make every material financial operation auditable.
+19. Do not sacrifice capital-accounting accuracy for attractive dashboard figures.
+20. Never claim build, test, or deployment success without actual execution evidence.
+
+---
+
+# 13. REQUIRED IMPLEMENTATION AND DELIVERY REPORT
+
+Do not finish by merely describing what should be improved.
+
+Perform the actual code improvements that are possible within the available repository environment.
+
+For each modification, provide:
+
+**1. Engineering Change**
+- File and module.
+- Previous behavior.
+- Identified defect.
+- Implemented correction.
+
+**2. Mathematical Verification**
+- Relevant formulas.
+- Assumptions.
+- Independent test cases.
+- Numerical results.
+
+**3. Testing Evidence**
+- Exact test commands.
+- Tests executed.
+- Passed tests.
+- Failed tests.
+- Unresolved test cases.
+
+**4. Operational Impact**
+- Effect on active position management.
+- Effect on automated entries.
+- Effect on capital accounting.
+- Effect on Demo and Live execution.
+- Any migration or compatibility requirements.
+
+**5. Remaining Work**
+- Outstanding defects.
+- Risks.
+- Dependencies.
+- Recommended next development task.
+
+Maintain a traceable record connecting each source-code modification to its requirement and test.
+
+If repository access or execution permissions are unavailable, do not fabricate completed changes. Provide the exact files, implementation patches, and verification commands needed to complete the work.
+
+---
+
+# 14. FINAL PRODUCT VISION
+
+ATHEER Trading Pro must evolve into an intelligent, adaptive, professional automated trading platform.
+
+Its principal objective is not to generate as many trades or signals as possible.
+
+Its objective is to manage capital intelligently.
+
+It must understand when to enter, when to remain invested, when to reduce exposure, when to exit early, and when an alternative opportunity represents a better use of capital.
+
+It must continuously monitor both the market and the financial condition of the account.
+
+It must understand the difference between unrealized gains and realized profits, between a profitable trade and profitable portfolio management, and between short-term success and cumulative capital growth.
+
+A professional trading system does not blindly defend its previous decisions.
+
+It evaluates new information, adapts to changing conditions, protects its capital, and acts when the expected benefit justifies the risk.
+
+**The ultimate engineering objective is to make ATHEER a disciplined, adaptive capital-management and automated execution system — not merely another trading signal generator.**
+
+Begin with Phase 1: Adaptive Active Position Management.
+
+Inspect the actual source code, implement the highest-priority corrections, execute the relevant tests, and report verifiable results before expanding into the next phase.

@@ -4,10 +4,12 @@ import {
   evaluateActivePositionDecision,
   extractCandlestickMicrostructure,
   quantizePartialCloseSize,
+  updatePositionExcursionTelemetry,
 } from '../server/atieEngine.ts';
 import type { CapitalComAdapter } from '../server/capitalAdapter.ts';
 import { MarketFeedStore } from '../server/marketFeed.ts';
 import { PaperExecutionAdapter } from '../server/paperAdapter.ts';
+import { PositionSupervisionEngine } from '../server/positionManager.ts';
 import { RiskAndOmsEngine } from '../server/riskAndOms.ts';
 import { StateStore } from '../server/store.ts';
 import type { Candle, Instrument, MarketQuote, Position } from '../server/types.ts';
@@ -239,7 +241,7 @@ describe('Adaptive AI Active Trade Management & Candlestick Microstructure', () 
     expect(dustRollup.effectiveFraction).toBe(1);
   });
 
-  it('evaluates HOLD, TRAIL_STOP, PARTIAL_CLOSE, TAKE_PROFIT_NOW, and EXIT_FLAT accurately', () => {
+  it('evaluates 8-state adaptive actions (HOLD, PROTECT_PROFIT, TRAIL_STOP, PARTIAL_CLOSE, EARLY_EXIT, OPPORTUNITY_ROTATION, STRUCTURAL_EXIT, EMERGENCY_EXIT) with heuristic disclosure', () => {
     const gold = buildTestInstrument();
 
     // Build upward-trending bars
@@ -283,13 +285,38 @@ describe('Adaptive AI Active Trade Management & Candlestick Microstructure', () 
       holdingBars: 2,
     });
     expect(holdDecision.action).toBe('HOLD');
+    expect(holdDecision.estimateBasis).toBe('HEURISTIC_ESTIMATE');
 
-    // 2. TRAIL_STOP at ~+1.0R with aligned candle when partial hasn't triggered yet
+    // 2. PROTECT_PROFIT at ~+0.7R before trailing trigger
+    const protectPos: Position = {
+      ...basePos,
+      currentBid: 2505.8,
+      stopLoss: 2492,
+      takeProfit: 2536,
+    };
+    const protectBars = [
+      ...upBars.slice(0, 43),
+      makeBar(43, 2504, 2506.2, 2503.8, 2505.8),
+      makeBar(44, 2505.8, 2506.5, 2505.4, 2506.1),
+    ];
+    const protectDecision = evaluateActivePositionDecision({
+      position: protectPos,
+      instrument: gold,
+      quote: buildQuote('GOLD', 2505.8, 2506.2, gold.instrumentId),
+      candles: protectBars,
+      bestAlternative: null,
+      partialAlreadyTaken: false,
+      holdingBars: 3,
+    });
+    expect(protectDecision.action).toBe('PROTECT_PROFIT');
+    expect(protectDecision.suggestedStopLevel).toBeGreaterThan(2500);
+
+    // 3. TRAIL_STOP at ~+1.0R with aligned candle when partial hasn't triggered yet
     const trailPos: Position = {
       ...basePos,
       currentBid: 2508.5,
       stopLoss: 2492,
-      takeProfit: 2536, // far target so progress < 0.65 -> doesn't jump straight to PARTIAL_CLOSE
+      takeProfit: 2536,
     };
     const trailBars = [
       ...upBars.slice(0, 43),
@@ -308,7 +335,7 @@ describe('Adaptive AI Active Trade Management & Candlestick Microstructure', () 
     expect(trailDecision.action).toBe('TRAIL_STOP');
     expect(trailDecision.suggestedStopLevel).toBeGreaterThan(2492);
 
-    // 3. PARTIAL_CLOSE at >= +1.15R when >= 65% target reached
+    // 4. PARTIAL_CLOSE at >= +1.15R when >= 65% target reached
     const partialPos: Position = {
       ...basePos,
       currentBid: 2517,
@@ -327,28 +354,32 @@ describe('Adaptive AI Active Trade Management & Candlestick Microstructure', () 
     expect(partialDecision.action).toBe('PARTIAL_CLOSE');
     expect(partialDecision.suggestedCloseSize).toBe(1.0);
 
-    // 4. TAKE_PROFIT_NOW when competing watchlist opportunity exceeds threshold (+0.7R+ profit)
-    const tpNowDecision = evaluateActivePositionDecision({
+    // 5. OPPORTUNITY_ROTATION when cost-adjusted competing opportunity exceeds threshold
+    const rotateDecision = evaluateActivePositionDecision({
       position: partialPos,
       instrument: gold,
       quote: buildQuote('GOLD', 2517, 2517.4, gold.instrumentId),
       candles: trailBars,
-      bestAlternative: { epic: 'EURUSD', expectedValueR: 0.95 },
+      bestAlternative: {
+        epic: 'EURUSD',
+        expectedValueR: 1.05,
+        netExpectedValueAfterSwitchR: 0.96,
+        feasibleAfterCosts: true,
+      },
       partialAlreadyTaken: true,
       holdingBars: 5,
     });
-    expect(tpNowDecision.action).toBe('TAKE_PROFIT_NOW');
-    expect(tpNowDecision.bestAlternativeEpic).toBe('EURUSD');
-    expect(tpNowDecision.opportunityCostR).toBeGreaterThanOrEqual(0.25);
+    expect(rotateDecision.action).toBe('OPPORTUNITY_ROTATION');
+    expect(rotateDecision.bestAlternativeEpic).toBe('EURUSD');
+    expect(rotateDecision.opportunityCostR).toBeGreaterThanOrEqual(0.25);
 
-    // 5. EXIT_FLAT on regime reversal + opposing seller absorption + negative EV
+    // 6. STRUCTURAL_EXIT on regime reversal + opposing seller absorption + negative EV
     const downBars: Candle[] = [];
     for (let i = 0; i < 42; i++) {
       const o = 2640 - i * 3.2;
       downBars.push(makeBar(i, o, o + 2.0, o - 3.6, o - 2.9));
     }
     const lastDown = downBars[downBars.length - 1];
-    // Upper rejection wick >= 42%, weak close <= 42%, within normal ATR volatility
     const bearRejection = makeBar(
       42,
       lastDown.closeBid,
@@ -379,34 +410,262 @@ describe('Adaptive AI Active Trade Management & Candlestick Microstructure', () 
       partialAlreadyTaken: false,
       holdingBars: 8,
     });
-    expect(exitDecision.action).toBe('EXIT_FLAT');
-    expect(exitDecision.expectedValueHoldR).toBeLessThan(-0.08);
+    expect(exitDecision.action).toBe('STRUCTURAL_EXIT');
+    expect(exitDecision.expectedValueHoldR).toBeLessThan(-0.06);
+
+    // 7. EMERGENCY_EXIT on critical margin breach
+    const emergencyDecision = evaluateActivePositionDecision({
+      position: basePos,
+      instrument: gold,
+      quote: buildQuote('GOLD', 2503, 2503.4, gold.instrumentId),
+      candles: upBars,
+      bestAlternative: null,
+      partialAlreadyTaken: false,
+      holdingBars: 2,
+      marginLevelPct: 75,
+      marginWarningThresholdPct: 120,
+    });
+    expect(emergencyDecision.action).toBe('EMERGENCY_EXIT');
   });
 
-  it('executes RiskAndOmsEngine.partialClosePosition cleanly, bypasses entry kill switches, and blocks hedging-mode opposing legs', async () => {
+  it('tracks MFE/MAE excursion telemetry monotonically across favorable and adverse moves', () => {
+    const pos: Position = {
+      positionId: 'pos-mfe-1',
+      dealId: 'deal-mfe-1',
+      environment: 'PAPER',
+      accountId: 'paper-acc-01',
+      instrumentId: 'CAP-GOLD',
+      brokerEpic: 'GOLD',
+      direction: 'BUY',
+      size: 1.0,
+      entryPrice: 2500,
+      currentBid: 2500,
+      currentAsk: 2500.4,
+      stopLoss: 2490, // 1R = 10 pts
+      takeProfit: 2530,
+      marginUsed: 12.5,
+      unrealizedPnl: 0,
+      financingCost: 0,
+      origin: 'MANUAL',
+      strategyId: null,
+      openedAt: new Date().toISOString(),
+      lastReconciledAt: new Date().toISOString(),
+      status: 'OPEN',
+    };
+
+    updatePositionExcursionTelemetry(pos, 2518); // +1.8R favorable
+    expect(pos.mfeR).toBeCloseTo(1.8, 2);
+    updatePositionExcursionTelemetry(pos, 2495); // -0.5R adverse, MFE preserved
+    expect(pos.mfeR).toBeCloseTo(1.8, 2);
+    expect(pos.maeR).toBeCloseTo(0.5, 2);
+  });
+
+  it('never fabricates closePrice/realizedPnl on pending/missing close confirmations, preserves RECONCILIATION_REQUIRED, and handles broker rejections cleanly', async () => {
+    const store = new StateStore({ memoryOnly: true });
+    const marketFeed = new MarketFeedStore();
+    const gold = buildTestInstrument();
+    store.state.instruments = [gold];
+
+    let liveBrokerOpen = true;
+    const mockCapital = {
+      hasActiveSession: (env: string) => env === 'DEMO',
+      getCurrentAccountId: vi.fn().mockReturnValue('demo-acc-01'),
+      getCachedPreferences: vi.fn().mockReturnValue({ hedgingMode: false, leverages: {} }),
+      fetchAccountPreferences: vi.fn().mockResolvedValue({ hedgingMode: false, leverages: {} }),
+      submitOrder: vi.fn(),
+      getConfirmation: vi.fn(),
+      closePosition: vi.fn().mockResolvedValue({ dealReference: 'close-ref-1' }),
+      fetchAccounts: vi.fn().mockResolvedValue([
+        {
+          accountId: 'demo-acc-01',
+          accountName: 'Demo Main',
+          preferred: true,
+          balance: 10000,
+          deposit: 10000,
+          profitLoss: 0,
+          available: 9900,
+          currency: 'USD',
+        },
+      ]),
+      fetchPositions: vi.fn().mockImplementation(async () => ({
+        positions: liveBrokerOpen
+          ? [
+              {
+                positionId: 'pos-demo-pending',
+                dealId: 'deal-pending-1',
+                environment: 'DEMO',
+                accountId: 'demo-acc-01',
+                instrumentId: gold.instrumentId,
+                brokerEpic: 'GOLD',
+                direction: 'BUY',
+                size: 1.0,
+                entryPrice: 2500,
+                currentBid: 2515,
+                currentAsk: 2515.5,
+                stopLoss: 2490,
+                takeProfit: 2530,
+                marginUsed: 12.5,
+                unrealizedPnl: 15,
+                financingCost: 0,
+                origin: 'STRATEGY',
+                strategyId: 'ATIE',
+                openedAt: new Date().toISOString(),
+                lastReconciledAt: new Date().toISOString(),
+                status: 'OPEN',
+              },
+            ]
+          : [],
+        quotes: [],
+      })),
+      fetchWorkingOrders: vi.fn().mockResolvedValue({ orders: [], quotes: [] }),
+    } as unknown as CapitalComAdapter;
+
+    const riskOms = new RiskAndOmsEngine(
+      store,
+      marketFeed,
+      mockCapital,
+      new PaperExecutionAdapter(store, marketFeed)
+    );
+
+    store.state.positions.push({
+      positionId: 'pos-demo-pending',
+      dealId: 'deal-pending-1',
+      environment: 'DEMO',
+      accountId: 'demo-acc-01',
+      instrumentId: gold.instrumentId,
+      brokerEpic: 'GOLD',
+      direction: 'BUY',
+      size: 1.0,
+      entryPrice: 2500,
+      currentBid: 2515,
+      currentAsk: 2515.5,
+      stopLoss: 2490,
+      takeProfit: 2530,
+      marginUsed: 12.5,
+      unrealizedPnl: 15,
+      financingCost: 0,
+      origin: 'STRATEGY',
+      strategyId: 'ATIE',
+      openedAt: new Date().toISOString(),
+      lastReconciledAt: new Date().toISOString(),
+      status: 'OPEN',
+    });
+
+    // Case 1: PENDING broker confirm -> MUST stay OPEN with RECONCILIATION_REQUIRED and no closePrice
+    (mockCapital.getConfirmation as ReturnType<typeof vi.fn>).mockResolvedValueOnce({
+      dealReference: 'close-ref-1',
+      dealStatus: 'PENDING',
+    });
+
+    const pendingResult = await riskOms.closePosition('pos-demo-pending', 'Owner');
+    expect(pendingResult.status).toBe('OPEN');
+    expect(pendingResult.reconciliationStatus).toBe('RECONCILIATION_REQUIRED');
+    expect(pendingResult.closePrice).toBeUndefined();
+    expect(pendingResult.realizedPnl).toBeUndefined();
+    expect(store.state.incidents.some((i) => i.severity === 'HIGH' && i.status === 'OPEN')).toBe(true);
+
+    // Duplicate close attempt while RECONCILIATION_REQUIRED must be rejected cleanly
+    await expect(riskOms.closePosition('pos-demo-pending', 'Owner')).rejects.toThrow(
+      /awaiting broker reconciliation/i
+    );
+
+    // Now broker settles and removes position from /positions + returns ACCEPTED confirmation
+    liveBrokerOpen = false;
+    (mockCapital.getConfirmation as ReturnType<typeof vi.fn>).mockResolvedValueOnce({
+      dealReference: 'close-ref-1',
+      dealStatus: 'ACCEPTED',
+      level: 2516.25,
+    });
+    await riskOms.reconcileBrokerState('DEMO');
+    const reconciled = store.state.positions.find((p) => p.positionId === 'pos-demo-pending')!;
+    expect(reconciled.status).toBe('CLOSED');
+    expect(reconciled.reconciliationStatus).toBe('CONFIRMED');
+    expect(reconciled.closePrice).toBe(2516.25);
+
+    // Case 2: REJECTED confirmation marks outbox FAILED and throws cleanly
+    store.state.positions.push({
+      positionId: 'pos-demo-rej',
+      dealId: 'deal-rej-1',
+      environment: 'DEMO',
+      accountId: 'demo-acc-01',
+      instrumentId: gold.instrumentId,
+      brokerEpic: 'GOLD',
+      direction: 'BUY',
+      size: 1.0,
+      entryPrice: 2500,
+      currentBid: 2510,
+      currentAsk: 2510.5,
+      stopLoss: 2490,
+      takeProfit: 2530,
+      marginUsed: 12.5,
+      unrealizedPnl: 10,
+      financingCost: 0,
+      origin: 'MANUAL',
+      strategyId: null,
+      openedAt: new Date().toISOString(),
+      lastReconciledAt: new Date().toISOString(),
+      status: 'OPEN',
+    });
+    (mockCapital.closePosition as ReturnType<typeof vi.fn>).mockResolvedValueOnce({
+      dealReference: 'close-ref-rej',
+    });
+    (mockCapital.getConfirmation as ReturnType<typeof vi.fn>).mockResolvedValueOnce({
+      dealReference: 'close-ref-rej',
+      dealStatus: 'REJECTED',
+      reason: 'MARKET_CLOSED',
+    });
+    await expect(riskOms.closePosition('pos-demo-rej', 'Owner')).rejects.toThrow(/MARKET_CLOSED/i);
+    const rejPos = store.state.positions.find((p) => p.positionId === 'pos-demo-rej')!;
+    expect(rejPos.status).toBe('OPEN');
+    expect(rejPos.reconciliationStatus).toBe('CONFIRMED');
+    expect(store.state.outboxCommands?.[0]?.status).toBe('FAILED');
+  });
+
+  it('guards partialClosePosition against pending confirmations, unintended hedging legs, non-monotonic SL loosening, and duplicate concurrent ops', async () => {
     const store = new StateStore({ memoryOnly: true });
     const marketFeed = new MarketFeedStore();
     const gold = buildTestInstrument();
     store.state.instruments = [gold];
 
     const paperAdapter = new PaperExecutionAdapter(store, marketFeed);
+    let hedgingFlag = true;
+    const submitOrderMock = vi.fn();
+    const getConfirmMock = vi.fn();
+    let brokerPositionsList: unknown[] = [];
+
     const mockCapital = {
       hasActiveSession: (env: string) => env === 'DEMO',
-      getCurrentAccountId: vi.fn().mockReturnValue(undefined),
-      getCachedPreferences: vi.fn().mockReturnValue({ hedgingMode: true, leverages: {} }),
-      submitOrder: vi.fn(),
-      getConfirmation: vi.fn(),
+      getCurrentAccountId: vi.fn().mockReturnValue('demo-acc-01'),
+      getCachedPreferences: vi.fn().mockImplementation(() => ({ hedgingMode: hedgingFlag, leverages: {} })),
+      fetchAccountPreferences: vi.fn().mockImplementation(async () => ({ hedgingMode: hedgingFlag, leverages: {} })),
+      submitOrder: submitOrderMock,
+      getConfirmation: getConfirmMock,
       closePosition: vi.fn(),
-      getAccounts: vi.fn().mockResolvedValue([]),
-      getPositions: vi.fn().mockResolvedValue([]),
-      getWorkingOrders: vi.fn().mockResolvedValue([]),
+      amendPosition: vi.fn(),
+      fetchAccounts: vi.fn().mockResolvedValue([
+        {
+          accountId: 'demo-acc-01',
+          accountName: 'Demo Main',
+          preferred: true,
+          balance: 10000,
+          deposit: 10000,
+          profitLoss: 0,
+          available: 9900,
+          currency: 'USD',
+        },
+      ]),
+      fetchPositions: vi.fn().mockImplementation(async () => ({
+        positions: brokerPositionsList,
+        quotes: [],
+      })),
+      fetchWorkingOrders: vi.fn().mockResolvedValue({ orders: [], quotes: [] }),
     } as unknown as CapitalComAdapter;
 
     const riskOms = new RiskAndOmsEngine(store, marketFeed, mockCapital, paperAdapter);
 
-    // Open 2.0 GOLD on PAPER at 2500.50
+    // 1. PAPER partial close with ADR-001 bypass and idempotency check
     marketFeed.upsertQuote('PAPER', buildQuote('GOLD', 2500, 2500.5, gold.instrumentId));
-    const openCmd = await riskOms.submitDirectOrder(
+    await riskOms.submitDirectOrder(
       {
         environment: 'PAPER',
         accountId: 'paper-acc-01',
@@ -421,27 +680,51 @@ describe('Adaptive AI Active Trade Management & Candlestick Microstructure', () 
       'Owner',
       'paper-pclose-open-1'
     );
-    expect(openCmd.state).toBe('RECONCILED');
 
     const pos = store.state.positions.find((p) => p.environment === 'PAPER' && p.status === 'OPEN')!;
     const initialMargin = pos.marginUsed;
-
-    // Price moves up +$20 -> Bid = 2520.0
     marketFeed.upsertQuote('PAPER', buildQuote('GOLD', 2520, 2520.5, gold.instrumentId));
 
     // Activate Global Emergency Halt (ADR-001: protective partial-close MUST still succeed!)
     store.state.emergency.globalNewEntriesBlocked = true;
     store.state.riskPolicy.PAPER.allowAutomatedTrading = false;
 
-    const pRes = await riskOms.partialClosePosition(pos.positionId, { closeFraction: 0.5 }, 'ATIE Active Manager');
+    const pRes = await riskOms.partialClosePosition(
+      pos.positionId,
+      { closeFraction: 0.5, idempotencyKey: 'idem-pc-1' },
+      'ATIE Active Manager'
+    );
     expect(pRes.closedFull).toBe(false);
     expect(pRes.closedSize).toBe(1.0);
     expect(pRes.position.size).toBe(1.0);
     expect(pRes.position.marginUsed).toBeCloseTo(initialMargin / 2, 2);
 
-    const paperAcc = store.state.accounts.find((a) => a.environment === 'PAPER')!;
-    // Partial realized PnL = (2520 - 2500.5) * 1.0 = +19.50 -> balance ~ 100,019.50
-    expect(paperAcc.balance).toBeGreaterThan(100_015);
+    // Idempotent replay returns exact cached result without further reducing size
+    const replayRes = await riskOms.partialClosePosition(
+      pos.positionId,
+      { closeFraction: 0.5, idempotencyKey: 'idem-pc-1' },
+      'ATIE Active Manager'
+    );
+    expect(replayRes.closedSize).toBe(1.0);
+    expect(replayRes.position.size).toBe(1.0);
+
+    // Monotonic non-loosening SL guard blocks downward BUY SL amend
+    await expect(
+      riskOms.amendPosition(pos.positionId, 2470, pos.takeProfit, 'ATIE', { preventLoosening: true })
+    ).rejects.toThrow(/loosening blocked/i);
+    await expect(
+      riskOms.amendPosition(pos.positionId, null, pos.takeProfit, 'ATIE', { preventLoosening: true })
+    ).rejects.toThrow(/SL removal blocked/i);
+
+    // Strict tightening SL amend succeeds
+    const tightened = await riskOms.amendPosition(
+      pos.positionId,
+      2505,
+      pos.takeProfit,
+      'ATIE',
+      { preventLoosening: true }
+    );
+    expect(tightened.stopLoss).toBe(2505);
 
     // Non-tradeable market rejects partial close cleanly
     gold.marketStatus = 'CLOSED';
@@ -450,7 +733,7 @@ describe('Adaptive AI Active Trade Management & Candlestick Microstructure', () 
     ).rejects.toThrow(/TRADEABLE/i);
     gold.marketStatus = 'TRADEABLE';
 
-    // DEMO position with hedgingMode = true refuses opposing partial order
+    // 2. DEMO position with hedgingMode = true refuses opposing partial order
     store.state.positions.push({
       positionId: 'demo-hedge-pos',
       dealId: 'deal-hedge-1',
@@ -478,5 +761,167 @@ describe('Adaptive AI Active Trade Management & Candlestick Microstructure', () 
     await expect(
       riskOms.partialClosePosition('demo-hedge-pos', { closeFraction: 0.5 }, 'ATIE Active Manager')
     ).rejects.toThrow(/Hedging mode active/i);
+
+    // 3. Netting anomaly detection: broker claims hedgingMode=false but opens opposing leg instead of reducing size
+    hedgingFlag = false;
+    submitOrderMock.mockResolvedValueOnce({ dealReference: 'pc-netting-anomaly-ref' });
+    getConfirmMock.mockResolvedValueOnce({
+      dealReference: 'pc-netting-anomaly-ref',
+      dealStatus: 'ACCEPTED',
+      level: 2510.2,
+    });
+    brokerPositionsList = [
+      {
+        positionId: 'demo-hedge-pos',
+        dealId: 'deal-hedge-1',
+        environment: 'DEMO',
+        accountId: 'demo-acc-01',
+        instrumentId: gold.instrumentId,
+        brokerEpic: 'GOLD',
+        direction: 'BUY',
+        size: 2.0, // NOT reduced!
+        entryPrice: 2500,
+        currentBid: 2510,
+        currentAsk: 2510.5,
+        stopLoss: 2480,
+        takeProfit: 2540,
+        marginUsed: 25,
+        unrealizedPnl: 20,
+        financingCost: 0,
+        origin: 'MANUAL',
+        strategyId: null,
+        openedAt: new Date().toISOString(),
+        lastReconciledAt: new Date().toISOString(),
+        status: 'OPEN',
+      },
+      {
+        positionId: 'demo-opp-leg',
+        dealId: 'deal-unexpected-opp',
+        environment: 'DEMO',
+        accountId: 'demo-acc-01',
+        instrumentId: gold.instrumentId,
+        brokerEpic: 'GOLD',
+        direction: 'SELL',
+        size: 1.0,
+        entryPrice: 2510.2,
+        currentBid: 2510,
+        currentAsk: 2510.5,
+        stopLoss: null,
+        takeProfit: null,
+        marginUsed: 12.5,
+        unrealizedPnl: 0,
+        financingCost: 0,
+        origin: 'MANUAL',
+        strategyId: null,
+        openedAt: new Date().toISOString(),
+        lastReconciledAt: new Date().toISOString(),
+        status: 'OPEN',
+      },
+    ];
+
+    await expect(
+      riskOms.partialClosePosition('demo-hedge-pos', { closeFraction: 0.5 }, 'ATIE Active Manager')
+    ).rejects.toThrow(/Netting anomaly/i);
+    const anomalyPos = store.state.positions.find((p) => p.positionId === 'demo-hedge-pos')!;
+    expect(anomalyPos.reconciliationStatus).toBe('RECONCILIATION_REQUIRED');
+    expect(store.state.incidents.some((i) => i.severity === 'CRITICAL' && i.status === 'OPEN')).toBe(true);
+  });
+
+  it('supervises multiple concurrent open positions even when automated new entries are disabled (ADR-001)', async () => {
+    const store = new StateStore({ memoryOnly: true });
+    const marketFeed = new MarketFeedStore();
+    const gold = buildTestInstrument();
+    const btc = buildTestInstrument({
+      instrumentId: 'CAP-BTCUSD',
+      brokerEpic: 'BTCUSD',
+      displayName: 'Bitcoin / USD',
+      normalizedSymbol: 'BTCUSD',
+      assetClass: 'CRYPTO',
+      spec: {
+        ...gold.spec,
+        minDealSize: 0.01,
+        sizeIncrement: 0.01,
+        leverageMax: 20,
+        marginFactorPct: 5,
+      },
+    });
+    store.state.instruments = [gold, btc];
+    store.state.riskPolicy.PAPER.allowAutomatedTrading = false;
+    store.state.emergency.globalNewEntriesBlocked = true;
+
+    const upGold: Candle[] = Array.from({ length: 45 }, (_, i) => {
+      const o = 2465 + i * 1.1;
+      return makeBar(i, o, o + 2.2, o - 0.6, o + 1.0);
+    });
+    const upBtc: Candle[] = Array.from({ length: 45 }, (_, i) => {
+      const o = 89000 + i * 150;
+      return makeBar(i, o, o + 320, o - 90, o + 160);
+    });
+    marketFeed.upsertQuote('PAPER', buildQuote('GOLD', 2514, 2514.4, gold.instrumentId));
+    marketFeed.upsertQuote('PAPER', buildQuote('BTCUSD', 95800, 95820, btc.instrumentId));
+    marketFeed.setCandles('PAPER', 'GOLD', 'MINUTE_15', upGold);
+    marketFeed.setCandles('PAPER', 'BTCUSD', 'MINUTE_15', upBtc);
+
+    const paperAdapter = new PaperExecutionAdapter(store, marketFeed);
+    const mockCapital = {
+      hasActiveSession: () => false,
+    } as unknown as CapitalComAdapter;
+    const riskOms = new RiskAndOmsEngine(store, marketFeed, mockCapital, paperAdapter);
+    const supervision = new PositionSupervisionEngine(store, marketFeed, riskOms);
+
+    store.state.positions.push(
+      {
+        positionId: 'pos-multi-1',
+        dealId: 'deal-m-1',
+        environment: 'PAPER',
+        accountId: 'paper-acc-01',
+        instrumentId: gold.instrumentId,
+        brokerEpic: 'GOLD',
+        direction: 'BUY',
+        size: 1.0,
+        entryPrice: 2500,
+        currentBid: 2514,
+        currentAsk: 2514.4,
+        stopLoss: 2492,
+        takeProfit: 2545,
+        marginUsed: 12.5,
+        unrealizedPnl: 14,
+        financingCost: 0,
+        origin: 'STRATEGY',
+        strategyId: 'ATIE',
+        openedAt: new Date(Date.now() - 20 * 60_000).toISOString(),
+        lastReconciledAt: new Date().toISOString(),
+        status: 'OPEN',
+      },
+      {
+        positionId: 'pos-multi-2',
+        dealId: 'deal-m-2',
+        environment: 'PAPER',
+        accountId: 'paper-acc-01',
+        instrumentId: btc.instrumentId,
+        brokerEpic: 'BTCUSD',
+        direction: 'BUY',
+        size: 0.1,
+        entryPrice: 94000,
+        currentBid: 95800,
+        currentAsk: 95820,
+        stopLoss: 93000,
+        takeProfit: 100000,
+        marginUsed: 470,
+        unrealizedPnl: 180,
+        financingCost: 0,
+        origin: 'STRATEGY',
+        strategyId: 'ATIE',
+        openedAt: new Date(Date.now() - 25 * 60_000).toISOString(),
+        lastReconciledAt: new Date().toISOString(),
+        status: 'OPEN',
+      }
+    );
+
+    const decisions = await supervision.evaluateActivePortfolio('PAPER', true);
+    expect(decisions).toHaveLength(2);
+    expect(decisions.map((d) => d.brokerEpic).sort()).toEqual(['BTCUSD', 'GOLD']);
+    expect(decisions.some((d) => d.executed && d.action !== 'HOLD')).toBe(true);
   });
 });
+

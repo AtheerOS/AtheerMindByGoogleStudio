@@ -410,4 +410,76 @@ CREATE TABLE IF NOT EXISTS system_config_revisions (
     applied_at              TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+-- -----------------------------------------------------------------------------
+-- 11. Exact 10^8 Scaled Double-Entry General Ledger & Forensic Trade Dossiers
+-- -----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS gl_journal_batches (
+    batch_id            VARCHAR(64) PRIMARY KEY,
+    external_ref        VARCHAR(128) NOT NULL UNIQUE,
+    environment         VARCHAR(16) NOT NULL CHECK (environment IN ('PAPER', 'DEMO', 'LIVE')),
+    account_id          VARCHAR(64) NOT NULL,
+    event_type          VARCHAR(40) NOT NULL CHECK (event_type IN (
+        'OPEN_MARGIN_ENCUMBRANCE', 'CLOSE_REALIZED_SETTLEMENT', 'PARTIAL_CLOSE_SETTLEMENT',
+        'DEMO_TOPUP', 'DEPOSIT', 'WITHDRAWAL', 'OVERNIGHT_SWAP', 'COMMISSION_FEE', 'BASELINE_INIT'
+    )),
+    deal_id             VARCHAR(80),
+    position_id         VARCHAR(64) REFERENCES positions(position_id),
+    broker_epic         VARCHAR(64),
+    total_debit_scaled  BIGINT NOT NULL CHECK (total_debit_scaled >= 0),
+    total_credit_scaled BIGINT NOT NULL CHECK (total_credit_scaled >= 0),
+    is_balanced         BOOLEAN NOT NULL GENERATED ALWAYS AS (total_debit_scaled = total_credit_scaled) STORED,
+    note                TEXT NOT NULL,
+    created_at          TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    CHECK (total_debit_scaled = total_credit_scaled)
+);
+
+CREATE TABLE IF NOT EXISTS gl_journal_entries (
+    entry_id            VARCHAR(80) PRIMARY KEY,
+    batch_id            VARCHAR(64) NOT NULL REFERENCES gl_journal_batches(batch_id) ON DELETE CASCADE,
+    account_code        VARCHAR(8) NOT NULL CHECK (account_code IN ('1010', '1020', '1030', '3010', '4010', '5010', '5020', '5030')),
+    account_name        VARCHAR(80) NOT NULL,
+    debit_scaled        BIGINT NOT NULL DEFAULT 0 CHECK (debit_scaled >= 0),
+    credit_scaled       BIGINT NOT NULL DEFAULT 0 CHECK (credit_scaled >= 0),
+    currency            VARCHAR(16) NOT NULL DEFAULT 'USD',
+    memo                TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_gl_entries_batch_account ON gl_journal_entries (batch_id, account_code);
+
+CREATE TABLE IF NOT EXISTS trade_dossiers (
+    dossier_id              VARCHAR(64) PRIMARY KEY,
+    position_id             VARCHAR(64) NOT NULL UNIQUE REFERENCES positions(position_id) ON DELETE CASCADE,
+    deal_id                 VARCHAR(80) NOT NULL,
+    environment             VARCHAR(16) NOT NULL CHECK (environment IN ('PAPER', 'DEMO', 'LIVE')),
+    account_id              VARCHAR(64) NOT NULL,
+    broker_epic             VARCHAR(64) NOT NULL,
+    direction               VARCHAR(8) NOT NULL CHECK (direction IN ('BUY', 'SELL')),
+    origin                  VARCHAR(32) NOT NULL,
+    skill_id                VARCHAR(80) NOT NULL,
+    conflict_policy         VARCHAR(48) NOT NULL,
+    size_multiplier         NUMERIC(6, 4) NOT NULL DEFAULT 1.0,
+    requested_size          NUMERIC(18, 8) NOT NULL,
+    executed_price          NUMERIC(18, 8) NOT NULL,
+    stop_loss               NUMERIC(18, 8),
+    take_profit             NUMERIC(18, 8),
+    mae_scaled              BIGINT NOT NULL DEFAULT 0,
+    mfe_scaled              BIGINT NOT NULL DEFAULT 0,
+    max_favorable_pips      NUMERIC(12, 2) NOT NULL DEFAULT 0,
+    max_adverse_pips        NUMERIC(12, 2) NOT NULL DEFAULT 0,
+    slippage_pips           NUMERIC(10, 2) NOT NULL DEFAULT 0,
+    entry_spread_pips       NUMERIC(10, 2) NOT NULL DEFAULT 0,
+    realized_pnl_scaled     BIGINT NOT NULL DEFAULT 0,
+    realized_pips           NUMERIC(12, 2) NOT NULL DEFAULT 0,
+    status                  VARCHAR(16) NOT NULL CHECK (status IN ('OPEN', 'CLOSED')),
+    entry_rationale         TEXT NOT NULL,
+    adjudication_json       JSONB,
+    suppressed_theses_json  JSONB NOT NULL DEFAULT '[]'::jsonb,
+    risk_checks_json        JSONB NOT NULL DEFAULT '[]'::jsonb,
+    supervision_timeline    JSONB NOT NULL DEFAULT '[]'::jsonb,
+    opened_at               TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    closed_at               TIMESTAMPTZ
+);
+
+CREATE INDEX IF NOT EXISTS idx_trade_dossiers_env_status ON trade_dossiers (environment, status, opened_at DESC);
+
 COMMIT;

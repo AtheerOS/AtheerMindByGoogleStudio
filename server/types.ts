@@ -105,6 +105,8 @@ export interface InstrumentSpec {
   maxDealSize: number;
   sizeIncrement: number;
   minStopDistancePct: number;
+  minStopDistanceValue?: number;
+  decimalPlacesFactor?: number;
   leverageMax: number;
   marginFactorPct: number;
   supportsMarket: boolean;
@@ -351,7 +353,8 @@ export interface ConfigRevisionRecord {
     | 'INDICATORS'
     | 'STRATEGY_PARAMS'
     | 'AUDIO_ALERTS'
-    | 'USER_PREFS';
+    | 'USER_PREFS'
+    | 'AUTOMATED_UNIVERSE';
   environment: BrokerEnvironment | 'GLOBAL';
   version: number;
   summary: string;
@@ -375,6 +378,7 @@ export interface RiskPreflightRequest {
   stopLoss?: number;
   takeProfit?: number;
   idempotencyKey?: string;
+  strictMaxQuoteAgeMs?: number;
 }
 
 export interface RiskCheckItem {
@@ -382,6 +386,22 @@ export interface RiskCheckItem {
   label: string;
   status: 'PASS' | 'WARN' | 'FAIL';
   detail: string;
+}
+
+export interface RiskSizingDiagnostics {
+  maxByRisk: number;
+  maxByExposure: number;
+  maxByMargin: number;
+  maxByAllocation: number;
+  bindingConstraint: string;
+  minDealSize: number;
+  sizeIncrement: number;
+  minDealMargin: number;
+  minDealNotional: number;
+  minDealRiskCash: number;
+  minimumEquityForMinDealPolicy: number;
+  smallAccountFeasible: boolean;
+  diagnosticMessage: string;
 }
 
 export interface RiskPreflightResult {
@@ -406,6 +426,7 @@ export interface RiskPreflightResult {
   worstCaseRiskPct: number;
   recommendedSize: number;
   quoteToAccountRate?: number;
+  sizingDiagnostics?: RiskSizingDiagnostics;
   checks: RiskCheckItem[];
   reasons: string[];
 }
@@ -478,6 +499,12 @@ export interface ExecutionAuthorizationGateResult {
   reasons: string[];
 }
 
+export type PositionReconciliationStatus =
+  | 'CONFIRMED'
+  | 'CLOSE_PENDING'
+  | 'PARTIAL_CLOSE_PENDING'
+  | 'RECONCILIATION_REQUIRED';
+
 export interface Position {
   positionId: string;
   dealId: string;
@@ -488,6 +515,7 @@ export interface Position {
   brokerEpic: string;
   direction: OrderDirection;
   size: number;
+  initialSize?: number;
   entryPrice: number;
   currentBid: number;
   currentAsk: number;
@@ -497,6 +525,19 @@ export interface Position {
   leverageUsed?: number;
   unrealizedPnl: number;
   financingCost: number;
+  commissionPaid?: number;
+  weightedAvgEntryPrice?: number;
+  realizedPartialPnl?: number;
+  partialCloseCount?: number;
+  lastPartialCloseAt?: string | null;
+  maxFavorablePrice?: number;
+  maxAdversePrice?: number;
+  mfeR?: number;
+  maeR?: number;
+  reconciliationStatus?: PositionReconciliationStatus;
+  pendingCloseOutboxId?: string | null;
+  lastManagedAt?: string | null;
+  lastManagementAction?: ActiveTradeAction | null;
   origin: 'MANUAL' | 'STRATEGY';
   strategyId: string | null;
   openedAt: string;
@@ -505,6 +546,59 @@ export interface Position {
   closedAt?: string;
   closePrice?: number;
   realizedPnl?: number;
+}
+
+export type LedgerTransactionType =
+  | 'TRADE_OPEN'
+  | 'PARTIAL_CLOSE'
+  | 'TRADE_CLOSE'
+  | 'COMMISSION'
+  | 'FINANCING'
+  | 'DEPOSIT'
+  | 'WITHDRAWAL'
+  | 'ADJUSTMENT';
+
+export interface LedgerTransactionRecord {
+  txId: string;
+  externalRef: string;
+  environment: BrokerEnvironment;
+  accountId: string;
+  brokerEpic?: string;
+  dealId?: string;
+  positionId?: string;
+  type: LedgerTransactionType;
+  size?: number;
+  price?: number;
+  grossAmount: number;
+  commission: number;
+  financing: number;
+  netAmount: number;
+  currency: string;
+  executedAt: string;
+  source: 'PAPER_SIM' | 'CAPITAL_COM' | 'OWNER_CASHFLOW';
+  note: string;
+}
+
+export interface PortfolioPerformanceSummary {
+  environment: BrokerEnvironment;
+  accountId: string;
+  timezone: string;
+  todayDateKey: string;
+  realizedPnlToday: number;
+  realizedTradingPnlTotal: number;
+  grossTradingPnlTotal: number;
+  totalCommissions: number;
+  totalFinancing: number;
+  depositsTotal: number;
+  withdrawalsTotal: number;
+  netExternalCashflow: number;
+  twrReturnPct: number;
+  modifiedDietzReturnPct: number;
+  unrealizedPnl: number;
+  closedTradeCount: number;
+  partialCloseCount: number;
+  winRatePct: number;
+  dataCoverageNote: string;
 }
 
 export type MarketRegime =
@@ -806,10 +900,13 @@ export interface PositionSupervisionConfig {
 
 export type ActiveTradeAction =
   | 'HOLD'
-  | 'PARTIAL_CLOSE'
+  | 'PROTECT_PROFIT'
   | 'TRAIL_STOP'
-  | 'TAKE_PROFIT_NOW'
-  | 'EXIT_FLAT';
+  | 'PARTIAL_CLOSE'
+  | 'EARLY_EXIT'
+  | 'STRUCTURAL_EXIT'
+  | 'OPPORTUNITY_ROTATION'
+  | 'EMERGENCY_EXIT';
 
 export interface AssetClassActiveSpec {
   assetClass: AssetClass;
@@ -857,8 +954,21 @@ export interface ActiveTradeDecision {
   executed: boolean;
   probTargetHit: number;
   probStopHit: number;
+  estimateBasis?: 'HEURISTIC_ESTIMATE' | 'CALIBRATED';
+  calibrationNote?: string;
   unrealizedR: number;
+  mfeR?: number;
+  maeR?: number;
+  remainingTargetR?: number;
+  downsideRiskR?: number;
+  remainingCostR?: number;
+  realizedPartialPnl?: number;
+  marginUsed?: number;
   holdingBars: number;
+  timeInPositionMinutes?: number;
+  spreadToAtrPct?: number;
+  higherTfTrend?: 'UP' | 'DOWN' | 'FLAT' | 'UNAVAILABLE';
+  regime?: MarketRegime;
   expectedValueHoldR: number;
   bestAlternativeEpic: string | null;
   bestAlternativeEvR: number;
@@ -880,9 +990,14 @@ export interface PositionSupervisionEvent {
   brokerEpic: string;
   action:
     | 'HOLD'
+    | 'PROTECT_PROFIT'
     | 'MOVE_SL_BREAKEVEN'
     | 'TRAIL_STOP_LOSS'
     | 'PARTIAL_CLOSE'
+    | 'EARLY_EXIT'
+    | 'STRUCTURAL_EXIT'
+    | 'OPPORTUNITY_ROTATION'
+    | 'EMERGENCY_EXIT'
     | 'TAKE_PROFIT_NOW'
     | 'EXIT_FLAT'
     | 'ALERT_VOLATILITY_SPIKE'
@@ -1005,6 +1120,7 @@ export interface AtieAutonomousConfig {
   maxConcurrentPositions: number;
   cooldownMinutes: number;
   monitoredEpics: string[];
+  automatedEpicsByEnv: Record<BrokerEnvironment, string[]>;
   lastScanAt: string | null;
   recentDecisions: AtieAutonomousDecision[];
 }
@@ -1214,6 +1330,312 @@ export interface ChiefIntelligenceCycle {
   activeStrategyCount: number;
 }
 
+export type SkillExecutionMode = 'FIXED_MIN_LOT' | 'COMPOUNDING';
+
+export type SkillActionType = 'BUY' | 'SELL' | 'FLIP_TO_BUY' | 'FLIP_TO_SELL' | 'HOLD';
+
+export interface SmcFairValueGap {
+  direction: 'BULLISH' | 'BEARISH';
+  top: number;
+  bottom: number;
+  gapSize: number;
+  isMitigated: boolean;
+}
+
+export interface SmcOrderBlock {
+  direction: 'BULLISH' | 'BEARISH';
+  high: number;
+  low: number;
+  strength: number;
+}
+
+export interface SmcPivots {
+  lastSwingHigh: number | null;
+  lastSwingLow: number | null;
+  isTrendExplosion: boolean;
+  consecutiveDirection: 'BULL' | 'BEAR' | 'MIXED';
+  recentMoveMagnitude: number;
+}
+
+export interface SmcAnalysisSummary {
+  epic: string;
+  currentPrice: number;
+  decimalPlaces: number;
+  spreadPips: number;
+  fvgs: SmcFairValueGap[];
+  orderBlocks: SmcOrderBlock[];
+  pivots: SmcPivots;
+  computedAt: string;
+}
+
+export interface NewsGuardStatus {
+  isBlocked: boolean;
+  reason: string | null;
+  nextEventTitle: string | null;
+  minutesToEvent: number | null;
+}
+
+export type ConflictResolutionPolicy =
+  | 'DOMINANT_CONVICTION_SIZE_HAIRCUT'
+  | 'STRICT_CONSENSUS_FLAT'
+  | 'HEDGED_SUBACCOUNT_ISOLATION';
+
+export type SkillAutonomyMode = 'OFF' | 'SHADOW' | 'CO_PILOT' | 'AUTO';
+
+export type DoubleEntryAccountCode =
+  | '1010' // Cash
+  | '1020' // Encumbered Margin
+  | '1030' // Unrealized PnL
+  | '3010' // Capital / Demo Top-Up
+  | '4010' // Realized Gain
+  | '5010' // Realized Loss
+  | '5020' // Overnight Swap
+  | '5030'; // Spread & Commission
+
+export interface GlJournalEntry {
+  entryId: string;
+  batchId: string;
+  accountCode: DoubleEntryAccountCode;
+  accountName: string;
+  debitScaled: number; // Scaled by 10^8 (exact integer)
+  creditScaled: number; // Scaled by 10^8 (exact integer)
+  currency: string;
+  memo: string;
+}
+
+export interface GlJournalBatch {
+  batchId: string;
+  externalRef: string;
+  environment: BrokerEnvironment;
+  accountId: string;
+  eventType:
+    | 'OPEN_MARGIN_ENCUMBRANCE'
+    | 'CLOSE_REALIZED_SETTLEMENT'
+    | 'PARTIAL_CLOSE_SETTLEMENT'
+    | 'DEMO_TOPUP'
+    | 'DEPOSIT'
+    | 'WITHDRAWAL'
+    | 'OVERNIGHT_SWAP'
+    | 'COMMISSION_FEE'
+    | 'BASELINE_INIT';
+  dealId?: string;
+  positionId?: string;
+  brokerEpic?: string;
+  totalDebitScaled: number;
+  totalCreditScaled: number;
+  isBalanced: boolean;
+  entries: GlJournalEntry[];
+  createdAt: string;
+  note: string;
+}
+
+export interface TrialBalanceRow {
+  accountCode: DoubleEntryAccountCode;
+  accountName: string;
+  debitTotal: number;
+  creditTotal: number;
+  netBalance: number;
+}
+
+export interface SuppressedThesis {
+  thesisId: string;
+  skillId: string;
+  agentName: string;
+  direction: OrderDirection;
+  rawConfidence: number;
+  regimeWeightedScore: number;
+  entryPrice: number;
+  stopLoss: number;
+  takeProfit: number;
+  suppressionReason: string;
+  createdAt: string;
+}
+
+export interface ConflictAdjudicationResult {
+  adjudicationId: string;
+  epic: string;
+  environment: BrokerEnvironment;
+  policyApplied: ConflictResolutionPolicy;
+  policyOverriddenReason: string | null;
+  regime: MarketRegime;
+  winningAction: SkillActionType;
+  winningSkillId: string | null;
+  dominantScore: number;
+  opposingScore: number;
+  sizeMultiplier: number;
+  deadbandBlocked: boolean;
+  stageNotes: {
+    stage1HorizonTriage: string;
+    stage2RegimeWeighting: string;
+    stage3CrossAssetCritique: string;
+    stage4PolicyResolution: string;
+  };
+  suppressedTheses: SuppressedThesis[];
+  decidedAt: string;
+}
+
+export interface TradeDossier {
+  dossierId: string;
+  positionId: string;
+  dealId: string;
+  environment: BrokerEnvironment;
+  accountId: string;
+  brokerEpic: string;
+  direction: OrderDirection;
+  origin: ExecutionOrigin;
+  skillId: string;
+  conflictPolicy: ConflictResolutionPolicy;
+  sizeMultiplier: number;
+  requestedSize: number;
+  executedPrice: number;
+  stopLoss: number | null;
+  takeProfit: number | null;
+  maeScaled: number;
+  mfeScaled: number;
+  maxFavorablePips: number;
+  maxAdversePips: number;
+  slippagePips: number;
+  entrySpreadPips: number;
+  realizedPnlScaled: number;
+  realizedPips: number;
+  status: 'OPEN' | 'CLOSED';
+  entryRationale: string;
+  adjudicationSnapshot: ConflictAdjudicationResult | null;
+  suppressedTheses: SuppressedThesis[];
+  riskChecksSummary: Array<{ name: string; status: 'PASS' | 'WARN' | 'FAIL'; detail: string }>;
+  supervisionTimeline: Array<{ timestamp: string; action: string; detail: string }>;
+  openedAt: string;
+  closedAt: string | null;
+}
+
+export interface CoPilotProposal {
+  proposalId: string;
+  environment: BrokerEnvironment;
+  accountId: string;
+  epic: string;
+  skillId: string;
+  direction: OrderDirection;
+  recommendedSize: number;
+  entryPrice: number;
+  stopLoss: number;
+  takeProfit: number;
+  confidenceScore: number;
+  rationale: string;
+  status: 'PENDING' | 'APPROVED' | 'APPROVED_HALF' | 'DISMISSED' | 'EXPIRED';
+  telegramMessageId?: number | null;
+  createdAt: string;
+  resolvedAt?: string | null;
+}
+
+export interface ReferenceFeedQuote {
+  source: 'REF_FUTURES' | 'REF_CRYPTO';
+  symbol: string;
+  mappedEpic: string;
+  lastPrice: number;
+  changePct24h: number;
+  volume24h: number;
+  orderFlowImbalance: number; // -1 to +1
+  basisBps: number;
+  status: 'LIVE' | 'DEGRADED' | 'OFFLINE';
+  updatedAt: string;
+}
+
+export interface QuickCalcPreview {
+  epic: string;
+  environment: BrokerEnvironment;
+  direction: OrderDirection;
+  entryPrice: number;
+  stopLoss: number;
+  takeProfit: number;
+  riskMode: 'PCT' | 'CASH';
+  riskValue: number;
+  riskAmountUsd: number;
+  stopDistancePrice: number;
+  stopDistancePips: number;
+  rewardToRisk: number;
+  calculatedSize: number;
+  estimatedMarginUsd: number;
+  pipValuePerLotUsd: number;
+  withinBrokerBounds: boolean;
+  warnings: string[];
+}
+
+export interface SkillProfileSummary {
+  skillId: string;
+  title: string;
+  targetAsset: string;
+  lotMode: SkillExecutionMode;
+  maxDailyTrades: number;
+  autonomyMode: SkillAutonomyMode;
+  horizon: 'SCALP' | 'INTRADAY' | 'SWING';
+  quarantined: boolean;
+  quarantineReason?: string | null;
+  antiLookaheadPassed: boolean;
+  antiLookaheadIssues: string[];
+  parameters: {
+    maxSpreadPips: number;
+    breakEvenPips: number;
+    riskPerTradePct: number;
+    timeExitMinutes: number;
+  };
+  updatedAt: string;
+  content: string;
+}
+
+export interface SkillEvaluationDecision {
+  skillId: string;
+  symbol: string;
+  waveDirection: 'GO_LONG' | 'RETURN_SHORT' | 'WAIT';
+  action: SkillActionType;
+  lotMode: SkillExecutionMode;
+  confidenceScore: number;
+  levels: {
+    entryPrice: number;
+    stopLoss: number;
+    takeProfit: number;
+    expectedPips: number;
+    slPips: number;
+  };
+  filtersStatus: {
+    spreadPips: number;
+    isSpreadValid: boolean;
+    isTrendExplosion: boolean;
+    isNewsWindow: boolean;
+    marginLevelPct: number | null;
+  };
+  rationale: string;
+  providerUsed: string;
+  evaluatedAt: string;
+}
+
+export interface SkillRuntimeState {
+  activeSkillId: string;
+  targetEpic: string;
+  lotMode: SkillExecutionMode;
+  isBotActive: boolean;
+  laserFocusActive?: boolean;
+  conflictPolicy?: ConflictResolutionPolicy;
+  dailyPipsCollected: number;
+  dailyTradesCount: number;
+  consecutiveLosses: number;
+  cooldownUntilMs: number;
+  maxDailyTrades: number;
+  maxSpreadPips: number;
+  minMarginLevelPct: number;
+  dailyLossCapPct: number;
+  dailyDateKey: string;
+  lastAiReasoning: string;
+  lastDecisionAction: SkillActionType;
+  lastDecisionExecuted: boolean;
+  lastSmcSummary: SmcAnalysisSummary | null;
+  lastNewsGuardStatus: NewsGuardStatus | null;
+  lastAdjudication?: ConflictAdjudicationResult | null;
+  lastEvaluatedAt: string | null;
+  aiGatekeeperMode?: 'GEMINI_ARMED' | 'LOCAL_PREFILTER' | 'FALLBACK_QUANT';
+  aiFallbackUntilMs?: number;
+  lastProviderUsed?: string | null;
+}
+
 export interface WorkstationSnapshot {
   authRequired: boolean;
   passcodeClaimed: boolean;
@@ -1224,15 +1646,35 @@ export interface WorkstationSnapshot {
   vaultStatus: Record<CapitalEnvironment, VaultCredentialStatus>;
   instruments: Instrument[];
   quotes: Record<string, MarketQuote>;
+  syntheticFlow?: Record<
+    string,
+    {
+      tickArrivalIntensity: number;
+      synthCvd: number;
+      spreadAdjustedStress: number;
+      lastTickImpulse: number;
+      updatedAt: string;
+    }
+  >;
+  referenceFeeds?: ReferenceFeedQuote[];
   strategies: StrategyDefinition[];
   strategyEligibilities: StrategyEligibilityResult[];
   strategyHealth?: StrategyHealthRecord[];
   signals: SignalItem[];
   orders: OrderCommand[];
   positions: Position[];
+  ledgerTransactions?: LedgerTransactionRecord[];
+  glBatches?: GlJournalBatch[];
+  trialBalance?: TrialBalanceRow[];
+  ledgerIntegral?: boolean;
+  tradeDossiers?: TradeDossier[];
+  coPilotProposals?: CoPilotProposal[];
+  performanceSummaries?: Partial<Record<BrokerEnvironment, PortfolioPerformanceSummary>>;
   outboxCommands?: OutboxCommandRecord[];
   portfolioRisk?: PortfolioRiskMetrics;
   intelligenceCycle?: ChiefIntelligenceCycle | null;
+  skills?: SkillProfileSummary[];
+  skillRuntime?: SkillRuntimeState;
   riskPolicy: Record<BrokerEnvironment, RiskPolicyConfig>;
   tradingDefaults: TradingDefaultsConfig;
   capitalAllocation: CapitalAllocationConfig;
@@ -1257,6 +1699,12 @@ export interface WorkstationSnapshot {
   positionSupervisionEvents?: PositionSupervisionEvent[];
   activeTradeDecisions?: ActiveTradeDecision[];
   aiProviderStatus?: AIProviderStatus;
+  telegramStatus?: {
+    enabled: boolean;
+    lastSentAt: string | null;
+    lastCommandAt: string | null;
+    lastCommandText: string | null;
+  };
   serviceHealth: ServiceHealthItem[];
 }
 
@@ -1269,4 +1717,6 @@ export interface GeminiExecutiveBrief {
   suggestedAction: 'PROCEED_WITH_RISK_PREFLIGHT' | 'WAIT_AND_OBSERVE' | 'STAND_DOWN';
   disclaimer: string;
 }
+
+
 

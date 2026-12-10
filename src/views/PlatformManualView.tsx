@@ -6,9 +6,11 @@ import {
   CheckCircle2,
   Cpu,
   Download,
+  FileCode2,
   FileText,
   Layers,
   Lock,
+  Palette,
   Search,
   Settings,
   ShieldCheck,
@@ -24,6 +26,65 @@ import { useTrading } from '../context/TradingContext.tsx';
 import type { ScreenId } from '../types/trading.ts';
 import { MANUAL_MERMAID_DIAGRAMS } from '../utils/manualDiagrams.ts';
 import { generatePlatformPdfGuide } from '../utils/pdfGuideGenerator.ts';
+import { downloadVisionDossierPdf } from '../utils/visionDossierPdfGenerator.ts';
+
+interface BlueprintDocItem {
+  id: string;
+  code: string;
+  title: string;
+  description: string;
+  filename: string;
+  href: string;
+  format: 'PDF' | 'MD';
+}
+
+const BLUEPRINT_MD_DOCS: BlueprintDocItem[] = [
+  {
+    id: 'master-md',
+    code: 'ATP-MASTER-4.0',
+    title: 'Complete Consolidated Dossier',
+    description: 'Single unified Markdown edition covering Vision, Design System, Languages, Architecture, and UX.',
+    filename: 'ATHEER-Trading-Pro-Complete-Vision-Design-Dossier.md',
+    href: '/downloads/ATHEER-Trading-Pro-Complete-Vision-Design-Dossier.md',
+    format: 'MD',
+  },
+  {
+    id: 'vision-md',
+    code: 'ATP-VIS-01',
+    title: '01. Vision, Goals & Aspirations',
+    description: 'Core problem statement, ADR-001 safety pillars, hybrid AI thesis, and long-term roadmap.',
+    filename: '01_VISION_GOALS_AND_ASPIRATIONS.md',
+    href: '/downloads/01_VISION_GOALS_AND_ASPIRATIONS.md',
+    format: 'MD',
+  },
+  {
+    id: 'design-md',
+    code: 'ATP-DS-02',
+    title: '02. Design Style & UI System',
+    description: 'Obsidian Dark & Light hex tokens, self-hosted WOFF2 typography, tabular-nums, and Canvas2D Glyph Atlas.',
+    filename: '02_DESIGN_STYLE_AND_UI_SYSTEM.md',
+    href: '/downloads/02_DESIGN_STYLE_AND_UI_SYSTEM.md',
+    format: 'MD',
+  },
+  {
+    id: 'arch-md',
+    code: 'ATP-ARCH-03',
+    title: '03. Languages, Stack & Architecture',
+    description: 'TypeScript 7 ESM, React 19, Markdown Skill DSL, SQL DDL, Gatekeeper, ConflictAdjudicator & 10^8 GL.',
+    filename: '03_LANGUAGES_STACK_AND_ARCHITECTURE.md',
+    href: '/downloads/03_LANGUAGES_STACK_AND_ARCHITECTURE.md',
+    format: 'MD',
+  },
+  {
+    id: 'ux-md',
+    code: 'ATP-UX-04',
+    title: '04. UX Insights & Ergonomics',
+    description: 'Zero-jitter data stability, draggable chart SL/TP, Zen Focus Mode, Co-Pilot sign-off & audio cues.',
+    filename: '04_UX_INSIGHTS_AND_WORKFLOW_ERGONOMICS.md',
+    href: '/downloads/04_UX_INSIGHTS_AND_WORKFLOW_ERGONOMICS.md',
+    format: 'MD',
+  },
+];
 
 interface ManualSection {
   id: string;
@@ -255,19 +316,19 @@ const SECTIONS: ManualSection[] = [
       {
         heading: 'Hold Expected Value vs Competing Opportunity Cost',
         detail:
-          'Continuously updates P(Target) and P(Stop) from unrealized R progress, causal candlestick pressure, and regime alignment, then compares Hold EV against the best competing setup across your monitored watchlist.',
+          'Continuously updates heuristic P(Target) and P(Stop) from unrealized R, MFE/MAE excursions, S/R reaction, higher-timeframe alignment, and financing/spread drag, then compares Net Hold EV against feasible competing setups across the automated universe.',
         formula:
-          'EV_hold = P(TP)*RemUpsideR - P(SL)*DownsideR - SpreadDragR - HoldingDragR   |   OppCost = max(0, BestAltEV - max(0, EV_hold))',
+          'EV_hold = P(TP)*RemUpsideR - P(SL)*DownsideR - SpreadDragR - HoldingDragR   |   OppCost = max(0, NetBestAltEV - max(0, EV_hold))',
       },
       {
-        heading: 'Five Deterministic Active Decisions',
+        heading: 'Eight Deterministic Active Protection & Exit States',
         detail:
-          '1) EXIT_FLAT: regime flipped against trade + opposing absorption + negative EV. 2) TAKE_PROFIT_NOW: profit >= +0.7R and Opportunity Cost exceeds asset-class threshold (or momentum stalled negative). 3) PARTIAL_CLOSE: scales out 40%–65% quantized to broker increment >= +1.15R and ratchets runner SL. 4) TRAIL_STOP: monotonically tightens ATR-scaled stop (never loosens). 5) HOLD: structure aligned.',
+          '1) EMERGENCY_EXIT: critical margin breach or extreme spread shock. 2) STRUCTURAL_EXIT: opposing regime flip + absorption + negative EV. 3) OPPORTUNITY_ROTATION: feasible superior alternative exceeds switch threshold net of switching costs. 4) EARLY_EXIT: momentum deceleration or large MFE profit giveback. 5) PARTIAL_CLOSE: step-quantized scale-out >= +1.15R. 6) TRAIL_STOP: monotonic ATR-scaled stop tightening. 7) PROTECT_PROFIT: moves stop to entry cost buffer / profit floor. 8) HOLD: structure aligned.',
       },
       {
-        heading: 'Hedging Mode Protection & Protective Precedence (ADR-001)',
+        heading: 'Hedging Protection, Pending Reconciliation & ADR-001 Precedence',
         detail:
-          'Protective trailing stops, partial closes, and exits bypass new-entry Emergency Halts and Daily Loss Caps so open capital is never trapped. On Capital.com DEMO/LIVE, if hedgingMode is active, partial close blocks accidental opposing legs—using full close or ATR trailing instead.',
+          'Protective exits and monotonic SL tightening bypass new-entry halts so open capital is never trapped. Closes and partial closes require terminal broker ACCEPTED confirmations and verify netting size reduction before marking CLOSED or CONFIRMED—preserving RECONCILIATION_REQUIRED otherwise.',
       },
     ],
   },
@@ -401,6 +462,7 @@ export function PlatformManualView() {
   const [activeId, setActiveId] = useState<string>('ALL');
   const [visualTab, setVisualTab] = useState<VisualTabId>('architecture');
   const [exportingPdf, setExportingPdf] = useState(false);
+  const [exportingVisionPdf, setExportingVisionPdf] = useState(false);
 
   const env = snapshot?.activeEnvironment ?? 'DEMO';
   const account = snapshot?.accounts.find((a) => a.environment === env);
@@ -448,6 +510,27 @@ export function PlatformManualView() {
       );
     } finally {
       setExportingPdf(false);
+    }
+  };
+
+  const handleDownloadVisionPdf = async () => {
+    if (exportingVisionPdf) return;
+    setExportingVisionPdf(true);
+    try {
+      await downloadVisionDossierPdf(snapshot);
+      notify(
+        'SUCCESS',
+        'Vision & Design System PDF Downloaded',
+        'Saved ATHEER-Trading-Pro-Vision-Design-Dossier.pdf with color tokens, typography, languages, and UX dossier.'
+      );
+    } catch (err) {
+      notify(
+        'ERROR',
+        'Vision PDF Export Failed',
+        err instanceof Error ? err.message : 'Unable to generate Vision Dossier PDF'
+      );
+    } finally {
+      setExportingVisionPdf(false);
     }
   };
 
@@ -576,6 +659,77 @@ export function PlatformManualView() {
           </div>
         </div>
       )}
+
+      {/* Vision, Design System, Languages & UX Downloadable Dossier Center */}
+      <section className="bg-[var(--bg-surface)] border border-[var(--border-subtle)] rounded-lg p-5 space-y-4">
+        <div className="flex flex-wrap items-start justify-between gap-3 border-b border-[var(--border-subtle)] pb-3">
+          <div>
+            <div className="flex items-center gap-2">
+              <Palette className="w-4 h-4 text-[var(--accent-teal)] shrink-0" />
+              <h2 className="font-display text-base font-bold">
+                Vision, Design System, Languages &amp; UX Dossier Downloads
+              </h2>
+            </div>
+            <p className="text-xs text-[var(--text-secondary)] mt-1 max-w-3xl">
+              Complete cohesive documentation suite outlining ATHEER Trading Pro&apos;s strategic vision, Obsidian UI design tokens, self-hosted anti-jitter typography, full-stack languages, and trader UX ergonomics—available in both PDF and Markdown (.md) formats.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              disabled={exportingVisionPdf}
+              onClick={handleDownloadVisionPdf}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded text-xs font-semibold bg-[var(--accent-teal)] text-[#07090d] hover:brightness-105 disabled:opacity-60 whitespace-nowrap"
+            >
+              <Download className="w-3.5 h-3.5 shrink-0" />
+              {exportingVisionPdf ? 'Building Dossier PDF...' : 'Download Vision & Design PDF'}
+            </button>
+            <a
+              href="/downloads/ATHEER-Trading-Pro-Vision-Design-Dossier.pdf"
+              download="ATHEER-Trading-Pro-Vision-Design-Dossier.pdf"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded text-xs font-medium bg-[var(--bg-input)] border border-[var(--border-subtle)] text-[var(--text-primary)] hover:border-[var(--accent-teal)] whitespace-nowrap"
+            >
+              <FileText className="w-3.5 h-3.5 text-[var(--accent-teal)] shrink-0" />
+              Direct Static PDF
+            </a>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
+          {BLUEPRINT_MD_DOCS.map((doc) => (
+            <div
+              key={doc.id}
+              className="p-3.5 rounded-md bg-[var(--bg-input)] border border-[var(--border-subtle)] flex flex-col justify-between gap-3"
+            >
+              <div>
+                <div className="flex items-center justify-between gap-2 text-[10px] font-mono text-[var(--text-muted)]">
+                  <span>{doc.code}</span>
+                  <span className="text-[var(--accent-teal)] font-semibold">.{doc.format.toLowerCase()}</span>
+                </div>
+                <div className="text-xs font-semibold text-[var(--text-primary)] mt-1">
+                  {doc.title}
+                </div>
+                <p className="text-[11px] text-[var(--text-secondary)] mt-1 leading-relaxed">
+                  {doc.description}
+                </p>
+              </div>
+              <div className="flex items-center justify-between gap-2 pt-2 border-t border-[var(--border-subtle)]/70">
+                <span className="font-mono text-[10px] text-[var(--text-muted)] truncate">
+                  {doc.filename}
+                </span>
+                <a
+                  href={doc.href}
+                  download={doc.filename}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded text-[11px] font-medium bg-[var(--bg-surface)] border border-[var(--border-subtle)] text-[var(--text-primary)] hover:border-[var(--accent-gold)] whitespace-nowrap shrink-0"
+                >
+                  <FileCode2 className="w-3 h-3 text-[var(--accent-gold)] shrink-0" />
+                  Download .md
+                </a>
+              </div>
+            </div>
+          ))}
+        </div>
+      </section>
 
       {/* Visual Architecture, Onboarding, Candlestick & Active EV Diagrams Showcase */}
       <section className="bg-[var(--bg-surface)] border border-[var(--border-subtle)] rounded-lg p-5 space-y-4">
@@ -805,8 +959,25 @@ export function PlatformManualView() {
           <div className="pt-3 mt-2 border-t border-[var(--border-subtle)] space-y-2 px-2 text-[11px] text-[var(--text-muted)]">
             <div className="flex items-center gap-1.5 font-medium text-[var(--text-secondary)]">
               <FileText className="w-3 h-3 text-[var(--accent-teal)]" />
-              Exportable PDF Edition
+              Exportable Dossiers
             </div>
+            <button
+              type="button"
+              disabled={exportingVisionPdf}
+              onClick={handleDownloadVisionPdf}
+              className="w-full flex items-center justify-center gap-1.5 py-1.5 px-2 rounded bg-[var(--bg-input)] border border-[var(--border-subtle)] text-[var(--text-primary)] hover:border-[var(--accent-teal)] text-[11px] font-medium whitespace-nowrap"
+            >
+              <Download className="w-3 h-3 text-[var(--accent-teal)]" />
+              {exportingVisionPdf ? 'Building...' : 'Vision & Design PDF'}
+            </button>
+            <a
+              href="/downloads/ATHEER-Trading-Pro-Complete-Vision-Design-Dossier.md"
+              download="ATHEER-Trading-Pro-Complete-Vision-Design-Dossier.md"
+              className="w-full flex items-center justify-center gap-1.5 py-1.5 px-2 rounded bg-[var(--bg-input)] border border-[var(--border-subtle)] text-[var(--text-primary)] hover:border-[var(--accent-teal)] text-[11px] font-medium whitespace-nowrap"
+            >
+              <FileCode2 className="w-3 h-3 text-[var(--accent-teal)]" />
+              Master Dossier (.md)
+            </a>
             <button
               type="button"
               disabled={exportingPdf}
@@ -814,11 +985,11 @@ export function PlatformManualView() {
               className="w-full flex items-center justify-center gap-1.5 py-1.5 px-2 rounded bg-[var(--bg-input)] border border-[var(--border-subtle)] text-[var(--text-primary)] hover:border-[var(--accent-gold)] text-[11px] font-medium whitespace-nowrap"
             >
               <Download className="w-3 h-3 text-[var(--accent-gold)]" />
-              {exportingPdf ? 'Generating...' : 'Save PDF Guide'}
+              {exportingPdf ? 'Generating...' : 'Technical Ops PDF'}
             </button>
             <div className="flex items-center gap-1.5 pt-0.5">
               <Activity className="w-3 h-3 text-[var(--accent-teal)]" />
-              <span className="font-mono text-[10px]">docs/PLATFORM_MANUAL.md</span>
+              <span className="font-mono text-[10px]">docs/blueprint/</span>
             </div>
             <div className="flex items-center gap-1.5">
               <Lock className="w-3 h-3" />

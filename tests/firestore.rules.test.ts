@@ -26,7 +26,7 @@ describe('Firestore Security Rules & Blueprint Contract (Dirty Dozen Invariants)
     expect(rulesSource).toContain('request.auth.token.email_verified == true');
     expect(rulesSource).toContain('request.auth.uid == userId');
     expect(rulesSource).toContain('resource.data.ownerId == request.auth.uid');
-    expect(rulesSource.match(/\(resource == null \|\| existing\(\)\.ownerId == request\.auth\.uid\)/g)?.length).toBe(4);
+    expect(rulesSource.match(/\(resource == null \|\| existing\(\)\.ownerId == request\.auth\.uid\)/g)?.length).toBe(6);
   });
 
   it('covers all collections declared in firebase-blueprint.json with matching match blocks', () => {
@@ -35,6 +35,8 @@ describe('Firestore Security Rules & Blueprint Contract (Dirty Dozen Invariants)
     expect(paths).toContain('/users/{userId}/workspaces/{layoutId}');
     expect(paths).toContain('/users/{userId}/journal/{noteId}');
     expect(paths).toContain('/users/{userId}/backtests/{runId}');
+    expect(paths).toContain('/users/{userId}/glBatches/{batchId}');
+    expect(paths).toContain('/users/{userId}/dossiers/{dossierId}');
 
     for (const collectionPath of paths) {
       expect(rulesSource).toContain(`match ${collectionPath}`);
@@ -54,6 +56,7 @@ describe('Firestore Security Rules & Blueprint Contract (Dirty Dozen Invariants)
     expect(rulesSource).toContain('data.widgetIds[0] is string');
     expect(rulesSource).toContain('data.body.size() <= 2000');
     expect(rulesSource).toContain('data.masterVolume >= 0 && data.masterVolume <= 100');
+    expect(rulesSource).toContain('data.totalDebitScaled == data.totalCreditScaled');
   });
 
   it('rejects Dirty Dozen adversarial payload patterns against blueprint constraints', () => {
@@ -62,7 +65,7 @@ describe('Firestore Security Rules & Blueprint Contract (Dirty Dozen Invariants)
     const journal = blueprint.entities.TradeJournalNote;
 
     // #4 Shadow / ghost field check: rules restrict with hasOnly on every entity
-    expect(rulesSource.match(/data\.keys\(\)\.hasOnly\(/g)?.length).toBe(4);
+    expect(rulesSource.match(/data\.keys\(\)\.hasOnly\(/g)?.length).toBe(6);
     // #7 Unbounded journal body rejected by maxLength 2000
     expect(journal.properties.body.maxLength).toBe(2000);
     // #8 Poisoned ID rejected by regex & length

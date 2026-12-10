@@ -752,19 +752,21 @@ export function computeProbabilityCalibration(
   inSampleBaselineWinProb?: number
 ): ProbabilityCalibrationMetrics {
   const oosTrades = trades.filter((t) => t.split === 'OUT_OF_SAMPLE');
-  const sample = oosTrades.length >= 4 ? oosTrades : trades;
 
-  if (sample.length === 0) {
+  if (oosTrades.length < 4) {
+    const oosWins = oosTrades.filter((t) => t.netPnl > 0).length;
     return {
       brierScore: 1,
       expectedCalibrationError: 1,
-      sampleSize: 0,
-      outOfSampleWinRatePct: 0,
+      sampleSize: oosTrades.length,
+      outOfSampleWinRatePct:
+        oosTrades.length > 0 ? Number(((oosWins / oosTrades.length) * 100).toFixed(1)) : 0,
       buckets: [],
       calibrationQuality: 'INSUFFICIENT_SAMPLE',
     };
   }
 
+  const sample = oosTrades;
   const isTrades = trades.filter((t) => t.split === 'IN_SAMPLE');
   const baselineProb =
     inSampleBaselineWinProb ??

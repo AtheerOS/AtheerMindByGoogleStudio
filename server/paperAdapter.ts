@@ -4,7 +4,13 @@ import type {
   ExecutionOrderPayload,
   IExecutionAdapter,
 } from './executionAdapter.ts';
+import { updatePositionExcursionTelemetry } from './atieEngine.ts';
 import type { MarketFeedStore } from './marketFeed.ts';
+import {
+  appendLedgerTransaction,
+  computeLedgerTradingPnlInWindow,
+  getDateKeyInTimezone,
+} from './performanceLedger.ts';
 import {
   resolveInstrumentLeverage,
   resolveQuoteToAccountRateStrict,
@@ -86,6 +92,26 @@ export class PaperExecutionAdapter implements IExecutionAdapter {
       };
       this.store.state.accounts.unshift(acc);
     }
+    if (!acc.subAccounts || acc.subAccounts.length === 0) {
+      const nowIso = new Date().toISOString();
+      acc.subAccounts = [
+        {
+          accountId: acc.accountId,
+          accountName: acc.accountName,
+          currency: acc.currency,
+          balance: acc.balance,
+          deposit: acc.balance,
+          profitLoss: acc.unrealizedPnl,
+          available: acc.availableMargin,
+          preferred: true,
+          equity: acc.equity,
+          usedMargin: acc.usedMargin,
+          openPositionCount: 0,
+          workingOrderCount: 0,
+          lastReconciledAt: nowIso,
+        },
+      ];
+    }
     if (accountId && acc.accountId !== accountId) {
       const sub = acc.subAccounts?.find((s) => s.accountId === accountId);
       if (!sub) {
@@ -140,6 +166,7 @@ export class PaperExecutionAdapter implements IExecutionAdapter {
         pos.currentAsk = q.ask;
       }
       const markPrice = pos.direction === 'BUY' ? pos.currentBid : pos.currentAsk;
+      updatePositionExcursionTelemetry(pos, markPrice);
       const contractSize = inst?.spec.contractSize ?? 1;
       const fx = resolveQuoteToAccountRateStrict(
         inst?.quoteCurrency ?? acc.currency,
@@ -156,15 +183,25 @@ export class PaperExecutionAdapter implements IExecutionAdapter {
       usedMarginTotal += Math.max(0, pos.marginUsed);
     }
 
-    const todayPrefix = new Date().toISOString().slice(0, 10);
-    const realizedToday = this.store.state.positions
-      .filter(
-        (p) =>
-          p.environment === 'PAPER' &&
-          p.status === 'CLOSED' &&
-          (p.closedAt ?? '').startsWith(todayPrefix)
-      )
-      .reduce((sum, p) => sum + (p.realizedPnl ?? 0), 0);
+    const nowIso = new Date().toISOString();
+    const tz = this.store.state.preferences?.timezone || 'UTC';
+    const todayDateKey = getDateKeyInTimezone(nowIso, tz);
+    const ledgerWin = computeLedgerTradingPnlInWindow(
+      this.store.state,
+      'PAPER',
+      acc.accountId,
+      { nowIso }
+    );
+    const realizedToday = ledgerWin.hasLedgerEntries
+      ? ledgerWin.todayTradingPnl
+      : this.store.state.positions
+          .filter(
+            (p) =>
+              p.environment === 'PAPER' &&
+              p.status === 'CLOSED' &&
+              getDateKeyInTimezone(p.closedAt ?? nowIso, tz) === todayDateKey
+          )
+          .reduce((sum, p) => sum + (p.realizedPnl ?? 0), 0);
 
     acc.unrealizedPnl = Number(unrealizedTotal.toFixed(2));
     acc.realizedPnlToday = Number(realizedToday.toFixed(2));
@@ -172,7 +209,7 @@ export class PaperExecutionAdapter implements IExecutionAdapter {
     acc.usedMargin = Number(usedMarginTotal.toFixed(2));
     acc.availableMargin = Number(Math.max(0, acc.equity - acc.usedMargin).toFixed(2));
     acc.peakEquity = Math.max(acc.peakEquity, acc.equity);
-    acc.lastReconciledAt = new Date().toISOString();
+    acc.lastReconciledAt = nowIso;
 
     if (acc.subAccounts && acc.subAccounts.length > 0) {
       const sub = acc.subAccounts[0];
@@ -315,6 +352,9 @@ export class PaperExecutionAdapter implements IExecutionAdapter {
         return { dealReference };
       }
 
+      const openCommission = Number(
+        (Math.max(0, inst?.spec.commissionPerLot ?? 0) * payload.size).toFixed(2)
+      );
       const pos: Position = {
         positionId: `pos-paper-${crypto.randomBytes(4).toString('hex')}`,
         dealId,
@@ -325,7 +365,9 @@ export class PaperExecutionAdapter implements IExecutionAdapter {
         brokerEpic: payload.epic,
         direction: payload.direction,
         size: payload.size,
+        initialSize: payload.size,
         entryPrice: fillPrice,
+        weightedAvgEntryPrice: fillPrice,
         currentBid: quote.bid,
         currentAsk: quote.ask,
         stopLoss: payload.stopLevel ?? null,
@@ -334,6 +376,10 @@ export class PaperExecutionAdapter implements IExecutionAdapter {
         leverageUsed: levInfo.effectiveLeverage,
         unrealizedPnl: 0,
         financingCost: 0,
+        commissionPaid: openCommission,
+        realizedPartialPnl: 0,
+        partialCloseCount: 0,
+        reconciliationStatus: 'CONFIRMED',
         origin: 'MANUAL',
         strategyId: null,
         openedAt: nowIso,
@@ -341,6 +387,28 @@ export class PaperExecutionAdapter implements IExecutionAdapter {
         status: 'OPEN',
       };
       this.store.state.positions.unshift(pos);
+      if (openCommission > 0) {
+        acc.balance = Number((acc.balance - openCommission).toFixed(2));
+      }
+      appendLedgerTransaction(this.store.state, {
+        externalRef: `paper-open-${dealId}`,
+        environment: 'PAPER',
+        accountId: acc.accountId,
+        brokerEpic: payload.epic,
+        dealId,
+        positionId: pos.positionId,
+        type: 'TRADE_OPEN',
+        size: payload.size,
+        price: fillPrice,
+        grossAmount: 0,
+        commission: openCommission,
+        financing: 0,
+        netAmount: -openCommission,
+        currency: acc.currency,
+        executedAt: nowIso,
+        source: 'PAPER_SIM',
+        note: `Opened ${payload.direction} ${payload.size} ${payload.epic} @ ${fillPrice}`,
+      });
       this.recomputePaperAccountBalances();
 
       this.confirmations.set(dealReference, {
@@ -424,19 +492,46 @@ export class PaperExecutionAdapter implements IExecutionAdapter {
         ? (closePrice - pos.entryPrice) * pos.size * contractSize
         : (pos.entryPrice - closePrice) * pos.size * contractSize) * rate;
     const realizedRounded = Number(realized.toFixed(2));
+    const closeCommission = Number(
+      (Math.max(0, inst?.spec.commissionPerLot ?? 0) * pos.size).toFixed(2)
+    );
+    const remainingFinancing = Number((pos.financingCost ?? 0).toFixed(2));
+    const netFinalLeg = Number((realizedRounded - closeCommission - remainingFinancing).toFixed(2));
     const nowIso = new Date().toISOString();
+    const dealReference = `PAPER-CLOSE-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
 
+    updatePositionExcursionTelemetry(pos, closePrice);
     pos.status = 'CLOSED';
     pos.closePrice = closePrice;
-    pos.realizedPnl = realizedRounded;
+    pos.commissionPaid = Number(((pos.commissionPaid ?? 0) + closeCommission).toFixed(2));
+    pos.realizedPnl = Number(((pos.realizedPartialPnl ?? 0) + netFinalLeg).toFixed(2));
     pos.unrealizedPnl = 0;
+    pos.reconciliationStatus = 'CONFIRMED';
     pos.closedAt = nowIso;
     pos.lastReconciledAt = nowIso;
 
-    acc.balance = Number((acc.balance + realizedRounded).toFixed(2));
+    acc.balance = Number((acc.balance + netFinalLeg).toFixed(2));
+    appendLedgerTransaction(this.store.state, {
+      externalRef: `paper-close-${dealReference}`,
+      environment: 'PAPER',
+      accountId: acc.accountId,
+      brokerEpic: pos.brokerEpic,
+      dealId,
+      positionId: pos.positionId,
+      type: 'TRADE_CLOSE',
+      size: pos.size,
+      price: closePrice,
+      grossAmount: realizedRounded,
+      commission: closeCommission,
+      financing: -remainingFinancing,
+      netAmount: netFinalLeg,
+      currency: acc.currency,
+      executedAt: nowIso,
+      source: 'PAPER_SIM',
+      note: `Closed ${pos.direction} ${pos.size} ${pos.brokerEpic} @ ${closePrice}`,
+    });
     this.recomputePaperAccountBalances();
 
-    const dealReference = `PAPER-CLOSE-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
     this.confirmations.set(dealReference, {
       createdAtMs: Date.now(),
       confirm: {
@@ -498,17 +593,49 @@ export class PaperExecutionAdapter implements IExecutionAdapter {
         : (pos.entryPrice - closePrice) * closeSize * contractSize) * rate;
     const realizedRounded = Number(realizedPart.toFixed(2));
     const oldSize = pos.size;
+    const closeRatio = Math.min(1, closeSize / Math.max(oldSize, 1e-8));
     const remainingRatio = remainder / Math.max(oldSize, 1e-8);
+    const closeCommission = Number(
+      (Math.max(0, inst?.spec.commissionPerLot ?? 0) * closeSize).toFixed(2)
+    );
+    const propFinancing = Number(((pos.financingCost ?? 0) * closeRatio).toFixed(2));
+    const netPartialLeg = Number((realizedRounded - closeCommission - propFinancing).toFixed(2));
     const nowIso = new Date().toISOString();
+    const dealReference = `PAPER-PCLOSE-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
 
+    updatePositionExcursionTelemetry(pos, closePrice);
     pos.size = remainder;
     pos.marginUsed = Number((pos.marginUsed * remainingRatio).toFixed(2));
+    pos.financingCost = Number(Math.max(0, (pos.financingCost ?? 0) - propFinancing).toFixed(2));
+    pos.commissionPaid = Number(((pos.commissionPaid ?? 0) + closeCommission).toFixed(2));
+    pos.realizedPartialPnl = Number(((pos.realizedPartialPnl ?? 0) + netPartialLeg).toFixed(2));
+    pos.partialCloseCount = (pos.partialCloseCount ?? 0) + 1;
+    pos.lastPartialCloseAt = nowIso;
+    pos.reconciliationStatus = 'CONFIRMED';
     pos.lastReconciledAt = nowIso;
 
-    acc.balance = Number((acc.balance + realizedRounded).toFixed(2));
+    acc.balance = Number((acc.balance + netPartialLeg).toFixed(2));
+    appendLedgerTransaction(this.store.state, {
+      externalRef: `paper-pclose-${dealReference}`,
+      environment: 'PAPER',
+      accountId: acc.accountId,
+      brokerEpic: pos.brokerEpic,
+      dealId,
+      positionId: pos.positionId,
+      type: 'PARTIAL_CLOSE',
+      size: closeSize,
+      price: closePrice,
+      grossAmount: realizedRounded,
+      commission: closeCommission,
+      financing: -propFinancing,
+      netAmount: netPartialLeg,
+      currency: acc.currency,
+      executedAt: nowIso,
+      source: 'PAPER_SIM',
+      note: `Partial close ${closeSize} ${pos.brokerEpic} @ ${closePrice} (remaining ${remainder})`,
+    });
     this.recomputePaperAccountBalances();
 
-    const dealReference = `PAPER-PCLOSE-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
     this.confirmations.set(dealReference, {
       createdAtMs: Date.now(),
       confirm: {
@@ -684,6 +811,84 @@ export class PaperExecutionAdapter implements IExecutionAdapter {
     return changed;
   }
 
+  public recordFinancingCharge(dealId: string, amount: number, note?: string): void {
+    const acc = this.getPaperAccount();
+    const pos = this.store.state.positions.find(
+      (p) => p.environment === 'PAPER' && p.dealId === dealId && p.status === 'OPEN'
+    );
+    if (!pos || !Number.isFinite(amount) || amount === 0) return;
+    const fee = Number(amount.toFixed(2));
+    const nowIso = new Date().toISOString();
+    pos.financingCost = Number(((pos.financingCost ?? 0) + Math.abs(fee)).toFixed(2));
+    acc.balance = Number((acc.balance - Math.abs(fee)).toFixed(2));
+    appendLedgerTransaction(this.store.state, {
+      externalRef: `paper-fin-${dealId}-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`,
+      environment: 'PAPER',
+      accountId: acc.accountId,
+      brokerEpic: pos.brokerEpic,
+      dealId,
+      positionId: pos.positionId,
+      type: 'FINANCING',
+      grossAmount: 0,
+      commission: 0,
+      financing: -Math.abs(fee),
+      netAmount: -Math.abs(fee),
+      currency: acc.currency,
+      executedAt: nowIso,
+      source: 'PAPER_SIM',
+      note: note ?? `Overnight swap/financing for ${pos.brokerEpic}`,
+    });
+    this.recomputePaperAccountBalances();
+    this.store.save();
+  }
+
+  public applyCashflow(
+    type: 'DEPOSIT' | 'WITHDRAWAL',
+    amount: number,
+    note?: string,
+    executedAt = new Date().toISOString()
+  ): { account: BrokerAccount; record: ReturnType<typeof appendLedgerTransaction>['record'] } {
+    if (!Number.isFinite(amount) || amount <= 0) {
+      throw new Error('Cashflow amount must be greater than 0');
+    }
+    const cleanAmount = Number(amount.toFixed(2));
+    const acc = this.getPaperAccount();
+    this.recomputePaperAccountBalances();
+
+    if (type === 'WITHDRAWAL' && cleanAmount > acc.availableMargin) {
+      throw new Error(
+        `Insufficient available paper margin: withdrawal $${cleanAmount.toFixed(
+          2
+        )} exceeds available $${acc.availableMargin.toFixed(2)}`
+      );
+    }
+
+    const signed = type === 'DEPOSIT' ? cleanAmount : -cleanAmount;
+    acc.balance = Number((acc.balance + signed).toFixed(2));
+    if (acc.subAccounts && acc.subAccounts[0]) {
+      acc.subAccounts[0].deposit = Number(((acc.subAccounts[0].deposit ?? 0) + signed).toFixed(2));
+    }
+
+    const { record } = appendLedgerTransaction(this.store.state, {
+      externalRef: `paper-cf-${type.toLowerCase()}-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+      environment: 'PAPER',
+      accountId: acc.accountId,
+      type,
+      grossAmount: signed,
+      commission: 0,
+      financing: 0,
+      netAmount: signed,
+      currency: acc.currency,
+      executedAt,
+      source: 'OWNER_CASHFLOW',
+      note: note?.trim() || `${type === 'DEPOSIT' ? 'Simulated deposit' : 'Simulated withdrawal'} $${cleanAmount.toFixed(2)}`,
+    });
+
+    this.recomputePaperAccountBalances();
+    this.store.save();
+    return { account: acc, record };
+  }
+
   public resetPaperAccount(balance = 100_000): BrokerAccount {
     const acc = this.getPaperAccount();
     const nowIso = new Date().toISOString();
@@ -693,6 +898,11 @@ export class PaperExecutionAdapter implements IExecutionAdapter {
     this.store.state.orders = this.store.state.orders.filter(
       (o) => o.environment !== 'PAPER'
     );
+    if (this.store.state.ledgerTransactions) {
+      this.store.state.ledgerTransactions = this.store.state.ledgerTransactions.filter(
+        (t) => t.environment !== 'PAPER'
+      );
+    }
     acc.balance = balance;
     acc.equity = balance;
     acc.availableMargin = balance;

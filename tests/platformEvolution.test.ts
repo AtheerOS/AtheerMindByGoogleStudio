@@ -640,6 +640,8 @@ describe('Platform Evolution Hardening & Institutional Capabilities', () => {
     expect(manualOversized.preflight.recommendedSize).toBe(0.0368);
 
     // 2) With autoResizeToRecommended (ATIE / Strategy auto-trading), 0.1245 downsizes cleanly to 0.0368 and executes
+    store.state.atieConfig.automatedEpicsByEnv.DEMO = ['BTCUSD'];
+    store.state.atieConfig.monitoredEpics = ['BTCUSD'];
     const autoOutcome = await orchestrator.submitIntent({
       environment: 'DEMO',
       accountId: demoAcc.accountId,

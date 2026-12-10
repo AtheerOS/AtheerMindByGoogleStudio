@@ -244,6 +244,145 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "GlBatchSummary": {
+      "title": "GlBatchSummary",
+      "description": "Cloud-synced Double-Entry General Ledger batch digest (10^8 scaled integers).",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "batchId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "environment": {
+          "type": "string",
+          "enum": ["PAPER", "DEMO", "LIVE"]
+        },
+        "eventType": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 48
+        },
+        "totalDebitScaled": {
+          "type": "integer"
+        },
+        "totalCreditScaled": {
+          "type": "integer"
+        },
+        "isBalanced": {
+          "type": "boolean"
+        },
+        "note": {
+          "type": "string",
+          "maxLength": 320
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "batchId",
+        "environment",
+        "eventType",
+        "totalDebitScaled",
+        "totalCreditScaled",
+        "isBalanced",
+        "note",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "TradeDossierSummary": {
+      "title": "TradeDossierSummary",
+      "description": "Cloud-synced forensic TradeDossier digest with MAE/MFE and realized Pips.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "dossierId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "environment": {
+          "type": "string",
+          "enum": ["PAPER", "DEMO", "LIVE"]
+        },
+        "brokerEpic": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "direction": {
+          "type": "string",
+          "enum": ["BUY", "SELL"]
+        },
+        "skillId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "status": {
+          "type": "string",
+          "enum": ["OPEN", "CLOSED"]
+        },
+        "realizedPips": {
+          "type": "number"
+        },
+        "maxFavorablePips": {
+          "type": "number"
+        },
+        "maxAdversePips": {
+          "type": "number"
+        },
+        "entryRationale": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1000
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "dossierId",
+        "environment",
+        "brokerEpic",
+        "direction",
+        "skillId",
+        "status",
+        "realizedPips",
+        "maxFavorablePips",
+        "maxAdversePips",
+        "entryRationale",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -270,6 +409,18 @@
         "$ref": "#/entities/StrategyBacktestSummary"
       },
       "description": "Compact quantitative strategy backtest summaries synced per user."
+    },
+    "/users/{userId}/glBatches/{batchId}": {
+      "schema": {
+        "$ref": "#/entities/GlBatchSummary"
+      },
+      "description": "Double-Entry General Ledger zero-sum batch digests synced per user."
+    },
+    "/users/{userId}/dossiers/{dossierId}": {
+      "schema": {
+        "$ref": "#/entities/TradeDossierSummary"
+      },
+      "description": "Forensic TradeDossier summaries synced per user."
     }
   }
 }
